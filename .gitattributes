@@ -1,0 +1,21 @@
+# 统一换行：仓库与工作区一律 LF，避免跨机器出现“整文件假改动”
+* text=auto eol=lf
+
+# 二进制：不做换行转换、不参与文本合并
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.zst binary
+*.zstd binary
+
+# 文本格式显式声明
+*.svg text
+*.md text
+*.json text
+*.yml text
+*.yaml text
+*.js text
+*.mjs text
