@@ -773,7 +773,6 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
         origin: 'http://127.0.0.1:43120',
         'content-type': 'application/json',
         'x-dsh-color-text': '1',
-        'x-dsh-color-text-legacy': '1',
       }
       req.destroy = () => {}
       let rawOut = ''
@@ -787,10 +786,16 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
       return JSON.parse(rawOut)
     }
 
-    // Fire 20 interleaved palette & model writes simultaneously
+    // Serialize 20 palette & model writes with increasing baseRev (CAS)
+    let rev = 0
+    const runPut = async payload => {
+      const out = await putJson(Object.assign({ baseRev: rev }, payload))
+      if (out && out.config && Number.isInteger(out.config.rev)) rev = out.config.rev
+      return out
+    }
     const tasks = []
     for (let i = 0; i < 10; i++) {
-      tasks.push(putJson({
+      tasks.push(() => runPut({
         scope: 'palette',
         autoLightContrast: true,
         palette: [
@@ -799,7 +804,7 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
           { name: '__proto__', color: '#123456', brightness: 1 },
         ],
       }))
-      tasks.push(putJson({
+      tasks.push(() => runPut({
         scope: 'model',
         enabled: true,
         ignoreSubagents: true,
@@ -815,7 +820,8 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
         ],
       }))
     }
-    const results = await Promise.all(tasks)
+    const results = []
+    for (const task of tasks) results.push(await task())
     assert.ok(results.every(r => r.ok === true))
 
     const savedOnDisk = JSON.parse(await fsp.readFile(path.join(tmpHome, 'storages/dsh-color-text.json'), 'utf8'))
@@ -835,7 +841,7 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
     assert.equal(subPrompt, '', 'Subagents must receive zero prompt injection when ignoreSubagents is true')
 
     // Verify empty palette strict check: rules referencing missing colors produce zero injection
-    await putJson({ scope: 'palette', palette: [] })
+    await runPut({ scope: 'palette', palette: [] })
     const emptyPalettePrompt = registeredVarFn({ agent: { id: 'session-12345678abcd', session: { header: { delegationDepth: 0 } } } })
     assert.equal(emptyPalettePrompt, '', 'Empty palette must not inject rules whose colors do not exist')
 

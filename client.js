@@ -910,7 +910,7 @@
             const p = node.parentElement
             if (!p) return NodeFilter.FILTER_REJECT
             if (p.closest('[data-dsh-color]')) return NodeFilter.FILTER_REJECT
-            if (p.closest('pre,script,style,textarea,kbd,samp,svg,math')) return NodeFilter.FILTER_REJECT
+            if (p.closest('pre,script,style,textarea,kbd,samp')) return NodeFilter.FILTER_REJECT
             return NodeFilter.FILTER_ACCEPT
           },
         })
@@ -954,7 +954,11 @@
             RICH_MARK.lastIndex = 0
             let cand
             while ((cand = RICH_MARK.exec(full)) !== null) {
-              if (effectiveColor(cand[1])) { m = cand; break }
+              if (!effectiveColor(cand[1])) continue
+              const pt = pointAtDom(nodes, cand.index)
+              if (pt && pt.node.parentElement && pt.node.parentElement.closest('code,pre')) continue
+              m = cand
+              break
             }
             if (!m) return
             const key = m[1]
@@ -1039,13 +1043,33 @@
       let structureCache = new WeakMap()
       const structureOriginals = new Set()
 
+      function restoreStructureOriginal(original) {
+        if (!original) return
+        const prevDisplay = original.dataset.dshRichPrevDisplay
+        const prevAria = original.dataset.dshRichPrevAriaHidden
+        if (prevDisplay !== undefined) {
+          if (prevDisplay) original.style.display = prevDisplay
+          else original.style.removeProperty('display')
+          delete original.dataset.dshRichPrevDisplay
+        } else {
+          original.style.removeProperty('display')
+        }
+        if (prevAria !== undefined) {
+          if (prevAria === '\u0000') original.removeAttribute('aria-hidden')
+          else original.setAttribute('aria-hidden', prevAria)
+          delete original.dataset.dshRichPrevAriaHidden
+        } else {
+          original.removeAttribute('aria-hidden')
+        }
+        original.removeAttribute('data-dsh-rich-hidden')
+        structureOriginals.delete(original)
+      }
+
       function revertRichClones(root) {
         const scope = root && root.querySelectorAll ? root : document
         scope.querySelectorAll('[data-dsh-rich-hidden="1"]').forEach(original => {
-          original.style.removeProperty('display')
-          original.removeAttribute('aria-hidden')
-          original.removeAttribute('data-dsh-rich-hidden')
-          structureOriginals.delete(original)
+          restoreStructureOriginal(original)
+          structureCache.delete(original)
         })
         scope.querySelectorAll('[data-dsh-rich-clone="1"]').forEach(clone => {
           structureClones.delete(clone)
@@ -1058,11 +1082,18 @@
         if (!block || !block.isConnected) return
         if (block.hasAttribute && block.hasAttribute('data-dsh-rich-clone')) return
         if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
-        if (!block.textContent.includes('[[')) return
+        if (block.querySelector && block.querySelector('button,input,textarea,select')) return
+        if (!block.textContent.includes('[[')) {
+          const stale = structureCache.get(block)
+          if (stale && stale.clone.parentNode) stale.clone.parentNode.removeChild(stale.clone)
+          structureCache.delete(block)
+          restoreStructureOriginal(block)
+          return
+        }
         // 仅在流式结束后处理：宿主仍在流式时文本会频繁变化，先跳过
         if (block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) return
         const cached = structureCache.get(block)
-        if (cached && cached.text === block.textContent && cached.clone.isConnected) return
+        if (cached && cached.signature === block.innerHTML && cached.clone.isConnected) return
         if (cached && cached.clone.parentNode) {
           structureClones.delete(cached.clone)
           cached.clone.parentNode.removeChild(cached.clone)
@@ -1083,12 +1114,17 @@
         }
         if (!next.querySelector('span[data-dsh-rich="1"]')) {
           if (next.parentNode) next.parentNode.removeChild(next)
+          restoreStructureOriginal(block)
           return
         }
         next.style.removeProperty('visibility')
         structureClones.set(next, block)
-        structureCache.set(block, { text: block.textContent, clone: next })
+        structureCache.set(block, { signature: block.innerHTML, clone: next })
         structureOriginals.add(block)
+        if (!block.dataset.dshRichPrevDisplay) {
+          block.dataset.dshRichPrevDisplay = block.style.display || ''
+          block.dataset.dshRichPrevAriaHidden = block.getAttribute('aria-hidden') === null ? '\u0000' : block.getAttribute('aria-hidden')
+        }
         block.setAttribute('data-dsh-rich-hidden', '1')
         block.setAttribute('aria-hidden', 'true')
         block.style.setProperty('display', 'none', 'important')
@@ -1117,10 +1153,11 @@
         root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
         for (const block of blocks) {
           if (!block.isConnected) continue
+          if (block.querySelector && block.querySelector('p,div,ul,ol,table,blockquote')) continue
           if (!block.textContent.includes('[[')) continue
           if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
           const old = richDomTimers.get(block)
-          if (old) window.clearTimeout(old)
+          if (old) { window.clearTimeout(old); richTimers.delete(old) }
           const timer = window.setTimeout(() => {
             richTimers.delete(timer)
             richDomTimers.delete(block)
@@ -1244,7 +1281,9 @@
       function collectRichBlocks() {
         const blocks = []
         const roots = getContentRoots()
-        if (richState.previewRoot && richState.previewRoot.isConnected) roots.push(richState.previewRoot)
+        for (const preview of richPreviewRoots) {
+          if (preview && preview.isConnected) roots.push(preview)
+        }
         for (const root of roots) {
           if (!root || !root.querySelectorAll) continue
           if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
@@ -1320,16 +1359,15 @@
           const text = textNodesForBlock.map(n => n.nodeValue).join('')
           const cachedState = richState.cache.get(block)
           const childCount = block.childNodes.length
-          const kids = Array.from(block.childNodes)
-          const sameKids = cachedState && Array.isArray(cachedState.kids) && cachedState.kids.length === kids.length && cachedState.kids.every((n, i) => n === kids[i])
+          const signature = block.innerHTML
           if (!text.includes('[[')) {
             if (!cachedState || cachedState.text !== text || cachedState.childCount !== childCount) {
-              richState.cache.set(block, { text, childCount, kids, entries: [] })
+              richState.cache.set(block, { text, signature, entries: [] })
               changed = true
             }
             continue
           }
-          if (cachedState && cachedState.text === text && cachedState.childCount === childCount && sameKids) {
+          if (cachedState && cachedState.text === text && cachedState.signature === signature) {
             for (const entry of cachedState.entries) pushEntry(block, entry)
             continue
           }
@@ -1347,7 +1385,7 @@
             const closeRange = richRange(block, end, m.index + m[0].length)
             entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean), start, end })
           }
-          richState.cache.set(block, { text, childCount, kids, entries })
+          richState.cache.set(block, { text, signature, entries })
           for (const entry of entries) pushEntry(block, entry)
           changed = true
         }
@@ -1427,6 +1465,14 @@
         if (!document.body) return
         try {
           syncActiveRecords()
+          for (const original of Array.from(structureOriginals)) {
+            if (!original.isConnected) {
+              const cached = structureCache.get(original)
+              if (cached && cached.clone.parentNode) cached.clone.parentNode.removeChild(cached.clone)
+              structureCache.delete(original)
+              structureOriginals.delete(original)
+            }
+          }
           for (const root of getContentRoots()) walk(root)
           if (richEnabled() && richMode() === 'dom') {
             for (const root of getContentRoots()) scheduleRichBlocksDom(root)
@@ -1985,7 +2031,7 @@
             setExpLink(exp.linkEmphasis === true)
             setExpMode(exp.richMode === 'dom' ? 'dom' : 'highlight')
           }
-          const onConflict = () => notify(tr('配置已在别处修改，已重新读取', 'Configuration changed elsewhere; reloaded'), true)
+          const onConflict = () => notify(tr('配置已在别处修改，请重新打开设置确认后再保存', 'Configuration changed elsewhere; reopen settings and review before saving'), true)
           window.addEventListener('dsh-color-text:experimental', syncExperimental)
           window.addEventListener('dsh-color-text:conflict', onConflict)
           window.addEventListener('dsh-color-text:theme', syncTheme)
@@ -3287,10 +3333,12 @@
                       try { richState.sheet.replaceSync(st.textContent) } catch { /* 忽略 */ }
                     }
                     console.info('[dsh-color-text] 自检已应用：示例首段应出现橙色背景，3 秒后清除')
-                    setTimeout(() => {
+                    const selfTestTimer = window.setTimeout(() => {
+                      richTimers.delete(selfTestTimer)
                       try { CSS.highlights.delete('dsh-ct-selftest') } catch { /* 忽略 */ }
                       scheduleRichRebuild(0)
                     }, 3000)
+                    richTimers.add(selfTestTimer)
                   } catch (error) { console.warn('[dsh-color-text] 自检失败', error) }
                 },
                 style: Object.assign({}, inputStyle, { cursor: 'pointer', fontSize: '11.5px', padding: '2px 8px' }),
@@ -3812,7 +3860,7 @@
             }
             if (relevant) schedule()
           })
-          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true })
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'aria-busy'] })
 
           // 监听宿主深/浅色主题切换，实时重算对话文字对比度与 UI 表面色
           let lastDark = isDarkTheme()
