@@ -933,7 +933,7 @@
         if (!owner || !owner.anchor || !owner.anchor.isConnected) return null
 
         // 没有 portal 能力或宿主未提供 shell.overlay 时，回退内嵌预览卡
-        if (!previewPortalAvailable || previewOverlayMountedCount <= 0) {
+        if (previewOverlayMountedCount <= 0) {
           if (owner.onModeChange) owner.onModeChange(true)
           return null
         }

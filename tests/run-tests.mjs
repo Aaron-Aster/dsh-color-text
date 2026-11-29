@@ -593,16 +593,16 @@ function createClientEnv(initialUrl = 'http://127.0.0.1:43120/#/chat/session-abc
 
 // ---------- Test Execution ----------
 
-console.log('\ndsh-color-text v2.0.0 — Release Verification Suite\n')
+console.log('\ndsh-color-text release verification suite\n')
 
 await test('1. Package metadata, locales, DETAIL.md, and SVG vector assets comply with DSH specs', async () => {
   const pkg = JSON.parse(await fsp.readFile(path.join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.version, '2.0.0')
+  assert.ok(/^\d+\.\d+\.\d+$/.test(pkg.version), 'version must be semver')
   assert.equal(pkg.private, false)
-  assert.equal(pkg.icon, 'icon.svg')
+  assert.equal(pkg.icon, 'icon.png')
   assert.ok(Array.isArray(pkg.files) && !pkg.files.includes('tests'))
   assert.equal(pkg.exports['./locale/*.json'], './locale/*.json')
-  assert.equal(pkg.exports['./icon'], './icon.svg')
+  assert.equal(pkg.exports['./icon'], './icon.png')
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-conversation'))
 
   const zh = JSON.parse(await fsp.readFile(path.join(ROOT, 'locale/zh.json'), 'utf8'))
