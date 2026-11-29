@@ -22,6 +22,24 @@
       const HOST_SESSIONS_URL = '/dsh-color-text/sessions.json'
       const HOST_HEADERS = { 'x-dsh-color-text': '1' }
       const BALL_KEY = 'dsh-color-text:ball'
+      const EXPERIMENTAL_KEY = 'dsh-color-text:experimental'
+
+      function loadExperimental() {
+        try {
+          const raw = localStorage.getItem(EXPERIMENTAL_KEY)
+          if (raw) {
+            const data = JSON.parse(raw)
+            return { richMarkers: data && data.richMarkers === true }
+          }
+        } catch { /* 忽略 */ }
+        return { richMarkers: false }
+      }
+
+      function saveExperimental(patch) {
+        const next = Object.assign(loadExperimental(), patch)
+        try { localStorage.setItem(EXPERIMENTAL_KEY, JSON.stringify(next)) } catch { /* 忽略 */ }
+        return next
+      }
 
       const MAX_PALETTE = 64
       const MAX_GROUPS = 24
@@ -838,6 +856,115 @@
         return document.body ? [document.body] : []
       }
 
+      const RICH_MARK = /\[\[([#a-zA-Z0-9_\-\u4e00-\u9fa5]{1,16}):((?:(?!\[\[|\]\])[^\n]){1,400}?)\]\]/g
+
+      function collectTextNodes(block) {
+        const nodes = []
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            const p = node.parentElement
+            if (!p) return NodeFilter.FILTER_REJECT
+            if (p.closest('[data-dsh-color]')) return NodeFilter.FILTER_REJECT
+            if (p.closest('pre,code,script,style,textarea,kbd,samp,svg,math')) return NodeFilter.FILTER_REJECT
+            return NodeFilter.FILTER_ACCEPT
+          },
+        })
+        while (walker.nextNode()) nodes.push(walker.currentNode)
+        return nodes
+      }
+
+      function pointAt(nodes, offset) {
+        let acc = 0
+        for (const node of nodes) {
+          const len = node.nodeValue.length
+          if (offset <= acc + len) return { node, offset: offset - acc }
+          acc += len
+        }
+        const last = nodes[nodes.length - 1]
+        return last ? { node: last, offset: last.nodeValue.length } : null
+      }
+
+      function makeRange(block, start, end) {
+        const nodes = collectTextNodes(block)
+        const a = pointAt(nodes, start)
+        const b = pointAt(nodes, end)
+        if (!a || !b) return null
+        const range = document.createRange()
+        range.setStart(a.node, a.offset)
+        range.setEnd(b.node, b.offset)
+        return range
+      }
+
+      function processRichBlock(block) {
+        if (loadExperimental().richMarkers !== true) return
+        if (!block || !block.isConnected) return
+        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
+        try {
+          for (let guard = 0; guard < 40; guard++) {
+            if (!block.isConnected) return
+            const nodes = collectTextNodes(block)
+            const full = nodes.map(n => n.nodeValue).join('')
+            if (!full.includes('[[')) return
+            RICH_MARK.lastIndex = 0
+            const m = RICH_MARK.exec(full)
+            if (!m) return
+            const key = m[1]
+            const color = effectiveColor(key)
+            if (!color) {
+              // 未知颜色：跳过该处，避免死循环
+              const skip = block.textContent.indexOf(m[0])
+              if (skip < 0) return
+              const node = collectTextNodes(block)
+              const tmp = pointAt(node, skip)
+              if (!tmp) return
+              // 用零宽标记临时替换不可行，直接返回避免卡死
+              return
+            }
+            const start = m.index
+            const innerStart = start + key.length + 3
+            const end = start + m[0].length
+            const closeRange = makeRange(block, end - 2, end)
+            if (closeRange) closeRange.deleteContents()
+            const openRange = makeRange(block, start, innerStart)
+            if (openRange) openRange.deleteContents()
+            const inner = makeRange(block, innerStart, end - 2)
+            if (!inner) return
+            const frag = inner.extractContents()
+            const span = document.createElement('span')
+            span.setAttribute('data-dsh-color', color)
+            span.setAttribute('data-dsh-color-key', key)
+            span.style.color = color
+            const glow = glowFor(entryBrightness(key), color)
+            if (glow) span.style.textShadow = glow
+            span.appendChild(frag)
+            inner.insertNode(span)
+          }
+        } catch (error) {
+          console.warn('[dsh-color-text] rich marker processing failed', error)
+        }
+      }
+
+      const richTimers = new WeakMap()
+      const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
+      function scheduleRichBlocks(root) {
+        if (loadExperimental().richMarkers !== true) return
+        if (!root || !root.querySelectorAll) return
+        const blocks = []
+        if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
+        root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
+        for (const block of blocks) {
+          if (!block.isConnected) continue
+          if (!block.textContent.includes('[[')) continue
+          if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
+          const old = richTimers.get(block)
+          if (old) clearTimeout(old)
+          richTimers.set(block, setTimeout(() => {
+            richTimers.delete(block)
+            processRichBlock(block)
+          }, 260))
+        }
+      }
+
       function walk(root) {
         if (!root) return
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -1361,6 +1488,8 @@
         const [collapsed, setCollapsed] = React.useState({})
         const [selectedGroupId, setSelectedGroupId] = React.useState('g-default')
         const [colorMenu, setColorMenu] = React.useState(null)
+        const [expRich, setExpRich] = React.useState(() => loadExperimental().richMarkers === true)
+        const expPreviewRef = React.useRef(null)
         const [ballEnabled, setBallEnabled] = React.useState(() => loadBallPref().enabled)
         const [ballIcon, setBallIcon] = React.useState(() => loadBallPref().icon)
         const [filterOpen, setFilterOpen] = React.useState(false)
@@ -1511,6 +1640,13 @@
         }
 
         React.useEffect(() => { loadSessions(false) }, [])
+
+        React.useEffect(() => {
+          const el = expPreviewRef.current
+          if (!el || !expRich) return
+          const blocks = el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote')
+          blocks.forEach(block => processRichBlock(block))
+        }, [expRich, tab])
 
         const relTime = ms => {
           if (!ms) return tr('未知', 'unknown')
@@ -2233,6 +2369,11 @@
               onClick: () => setTab('model'),
               style: Object.assign({}, inputStyle, { cursor: 'pointer', opacity: tab === 'model' ? 1 : 0.6, fontWeight: tab === 'model' ? 600 : 400 }),
             }, tr('模型使用', 'Model rules') + (dirty ? ' ●' : '')),
+            h('button', {
+              type: 'button',
+              onClick: () => setTab('experimental'),
+              style: Object.assign({}, inputStyle, { cursor: 'pointer', opacity: tab === 'experimental' ? 1 : 0.6, fontWeight: tab === 'experimental' ? 600 : 400 }),
+            }, tr('实验性选项', 'Experimental')),
           ),
           h('div', { style: { display: tab === 'colors' ? 'grid' : 'none', gap: '14px' } },
             h('p', { style: { margin: 0, opacity: 0.75, fontSize: '13px', lineHeight: 1.6 } },
@@ -2529,6 +2670,56 @@
                 whiteSpace: 'pre-wrap', maxHeight: '180px', overflow: 'auto',
               },
             }, localPreview || promptText || tr('（当前无有效规则与补充说明，不注入系统提示）', '(No active rules or notes — nothing injected)')),
+          ),
+          h('div', {
+            style: { display: tab === 'experimental' ? 'grid' : 'none', gap: '12px' },
+          },
+            h('div', { style: { fontWeight: 600, fontSize: '13px' } }, tr('实验性选项', 'Experimental options')),
+            h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '12.5px', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: expRich,
+                onChange: e => {
+                  const next = e.target.checked
+                  saveExperimental({ richMarkers: next })
+                  setExpRich(next)
+                },
+              }),
+              h('span', null,
+                tr('兼容 Markdown / LaTeX 的标记渲染', 'Render markers that span Markdown/LaTeX'),
+                h('span', { style: { display: 'block', opacity: 0.6, fontSize: '11.5px', lineHeight: 1.5 } },
+                  tr('开启后，[[红:这段 **加粗** 文字]] 这类跨格式的标记也能整体上色；会对该段做 DOM 包裹，流式输出时可能有轻微延迟。',
+                     'Allows markers spanning bold/italic/code/math. Wraps DOM ranges; may add a small delay while streaming.'))),
+            ),
+            h('div', { style: { fontSize: '11.5px', opacity: 0.6 } }, tr('渲染测试（下面的示例会按当前开关实时处理）', 'Live sample (processed with the current setting)')),
+            h('div', {
+              ref: expPreviewRef,
+              style: {
+                display: 'grid', gap: '8px', padding: '12px 14px', borderRadius: '8px',
+                border: '1px solid ' + surf.border, background: surf.cardBg,
+                fontSize: '13.5px', lineHeight: 1.8,
+              },
+            },
+              h('p', { style: { margin: 0 } },
+                '[[红:这段包含 ',
+                h('strong', null, '加粗'),
+                '、',
+                h('em', null, '斜体'),
+                ' 和 ',
+                h('code', null, 'inline code'),
+                ' 的标记]]'),
+              h('p', { style: { margin: 0 } },
+                '[[蓝:公式示例 ',
+                h('span', { style: { fontFamily: 'serif', fontStyle: 'italic' } }, 'E = mc²'),
+                '，还有 ',
+                h('strong', null, '强调'),
+                ']]'),
+              h('ul', { style: { margin: 0, paddingLeft: '20px' } },
+                h('li', null, '[[绿:列表项里也能包住 ', h('strong', null, '粗体'), ']]'),
+                h('li', null, '[[紫:普通行内标记]] 与未包裹的文本')),
+              h('p', { style: { margin: 0, opacity: 0.75 } },
+                tr('提示：关闭开关后，上面两段应显示原始括号。', 'With the option off, markers above stay literal.')),
+            ),
           ),
           pickerFor ? renderPicker() : null,
         )
