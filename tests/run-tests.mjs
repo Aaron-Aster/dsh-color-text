@@ -70,8 +70,8 @@ class MockText extends MockNode {
   set nodeValue(v) {
     const prev = this._val
     this._val = String(v ?? '')
-    if (prev !== this._val && this.ownerDocument) {
-      this.ownerDocument._recordMutation({ type: 'characterData', target: this, addedNodes: [] })
+    if (this.ownerDocument) {
+      this.ownerDocument._recordMutation({ type: 'characterData', target: this, oldValue: prev, addedNodes: [] })
     }
   }
   get textContent() { return this._val }
@@ -118,14 +118,16 @@ class MockElement extends MockNode {
     this._rect = { left: 160, top: 60, right: 820, bottom: 660, width: 660, height: 600 }
   }
   setAttribute(k, v) {
+    const oldValue = this.getAttribute(k)
     this.attributes.set(k, String(v))
     if (this.ownerDocument) {
-      this.ownerDocument._recordMutation({ type: 'attributes', attributeName: k, target: this, addedNodes: [] })
+      this.ownerDocument._recordMutation({ type: 'attributes', attributeName: k, oldValue, target: this, addedNodes: [] })
     }
   }
   removeAttribute(k) {
+    const oldValue = this.getAttribute(k)
     if (this.attributes.delete(k) && this.ownerDocument) {
-      this.ownerDocument._recordMutation({ type: 'attributes', attributeName: k, target: this, addedNodes: [] })
+      this.ownerDocument._recordMutation({ type: 'attributes', attributeName: k, oldValue, target: this, addedNodes: [] })
     }
   }
   hasAttribute(k) { return this.attributes.has(k) }
@@ -205,7 +207,7 @@ class MockElement extends MockNode {
   getBoundingClientRect() { return this._rect }
 }
 
-function createClientEnv(initialUrl = 'http://127.0.0.1:43120/#/chat/session-abcd1234efgh5678') {
+function createClientEnv(initialUrl = 'http://127.0.0.1:43120/#/chat/session-abcd1234efgh5678', exposeBrightness = false) {
   const listeners = new Map()
   const docListeners = new Map()
   const observers = new Set()
@@ -292,7 +294,8 @@ function createClientEnv(initialUrl = 'http://127.0.0.1:43120/#/chat/session-abc
     _push(rec) {
       if (rec.type === 'attributes') {
         if (!this.options.attributes) return
-        if (!this.targets.has(rec.target)) return
+        if (!this.targets.has(rec.target) &&
+            !(this.options.subtree && Array.from(this.targets).some(target => target.contains(rec.target)))) return
         if (Array.isArray(this.options.attributeFilter) && !this.options.attributeFilter.includes(rec.attributeName)) return
       } else if (!this.options.childList && !this.options.characterData) {
         return
@@ -578,7 +581,11 @@ function createClientEnv(initialUrl = 'http://127.0.0.1:43120/#/chat/session-abc
     encodeURIComponent,
   })
 
-  const code = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8')
+  let code = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8')
+  if (exposeBrightness) {
+    code = code.replace("return { name, inject: ['slots', 'locale'], apply }",
+      "return { name, inject: ['slots', 'locale'], apply, setPaletteBrightness }")
+  }
   vm.runInContext(code, context, { filename: 'client.js' })
 
   return {
@@ -1173,6 +1180,61 @@ await test('8. Incremental text processing leaves chat history untouched and dis
   const first = appendParagraph(newFlow, '[[红:replacement flow]]')
   flushAll()
   assert.equal(first.p.textContent, 'replacement flow')
+  dispose()
+})
+
+await test('9. Direct Text replacement, refresh ordering and slot retargeting preserve the current text', () => {
+  const { doc, loadedModule, flushAll } = createClientEnv(undefined, true)
+  const flow = doc.createElement('main')
+  flow.setAttribute('data-slot', 'conversation.chat.flow')
+  doc.body.appendChild(flow)
+  const p = doc.createElement('p')
+  let source = doc.createTextNode('[[红:stale]]')
+  p.appendChild(source)
+  flow.appendChild(p)
+  const dispose = loadedModule.apply({})
+
+  p.removeChild(source)
+  source = doc.createTextNode('fresh')
+  p.appendChild(source)
+  flushAll()
+  assert.equal(p.textContent, 'fresh')
+  assert.equal(p.querySelectorAll('[data-dsh-color-wrap]').length, 0)
+
+  source.nodeValue = '[[红:old]]'
+  flushAll()
+  source.nodeValue = ''
+  loadedModule.setPaletteBrightness('红', 0.9)
+  flushAll()
+  assert.equal(p.textContent, '', 'Explicit host clear must remain cleared after refresh')
+
+  source.nodeValue = '[[红:new]]'
+  loadedModule.setPaletteBrightness('红', 0.8)
+  flushAll()
+  assert.equal(p.textContent, 'new', 'A plugin-owned clear must not remove the new wrapper')
+
+  const second = doc.createElement('main')
+  const next = doc.createElement('p')
+  next.textContent = '[[绿:next]]'
+  second.appendChild(next)
+  doc.body.appendChild(second)
+  flushAll()
+  flow.removeAttribute('data-slot')
+  second.setAttribute('data-slot', 'conversation.chat.flow')
+  flushAll()
+  assert.equal(p.textContent, '[[红:new]]')
+  assert.equal(next.textContent, 'next')
+  flushAll()
+
+  let inspections = 0
+  const contains = second.contains
+  second.contains = function (...args) {
+    inspections++
+    return contains.apply(this, args)
+  }
+  flow.setAttribute('data-slot', 'settings.unrelated')
+  flushAll()
+  assert.equal(inspections, 0, 'Unrelated slot change must not inspect the active flow')
   dispose()
 })
 

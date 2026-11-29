@@ -867,6 +867,26 @@
         return frag
       }
 
+      let ownTextWrites = new WeakMap()
+
+      function writeText(node, value) {
+        if (node.nodeValue === value) return
+        if (observer && document.body.contains(node)) {
+          const writes = ownTextWrites.get(node) || []
+          writes.push(node.nodeValue)
+          ownTextWrites.set(node, writes)
+        }
+        node.nodeValue = value
+      }
+
+      function isOwnTextWrite(record) {
+        const writes = ownTextWrites.get(record.target)
+        if (!writes || writes[0] !== record.oldValue) return false
+        writes.shift()
+        if (!writes.length) ownTextWrites.delete(record.target)
+        return true
+      }
+
       function applyTextRecord(textNode, rawText) {
         const parent = textNode.parentNode
         if (!parent) return false
@@ -878,7 +898,7 @@
             if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
             nodeRecords.delete(textNode)
             activeRecords.delete(rec)
-            if (textNode.nodeValue !== rawText) textNode.nodeValue = rawText
+            writeText(textNode, rawText)
           }
           return false
         }
@@ -888,7 +908,7 @@
           wrap.setAttribute('data-dsh-color-wrap', '')
           wrap.appendChild(frag)
           parent.insertBefore(wrap, textNode)
-          textNode.nodeValue = ''
+          writeText(textNode, '')
           rec = { textNode, wrap, raw: rawText }
           nodeRecords.set(textNode, rec)
           activeRecords.add(rec)
@@ -899,12 +919,12 @@
           if (rec.wrap.parentNode !== parent || rec.wrap.nextSibling !== textNode) {
             parent.insertBefore(rec.wrap, textNode)
           }
-          if (textNode.nodeValue !== '') textNode.nodeValue = ''
+          writeText(textNode, '')
         }
         return true
       }
 
-      function updateTextNode(node, roots) {
+      function updateTextNode(node, roots, recolor = false) {
         const rec = nodeRecords.get(node)
         if (!rec && (!node.nodeValue || !node.nodeValue.includes('[['))) return
         const eligible = node.isConnected && roots.some(root => root.contains(node)) && !shouldSkipElement(node.parentElement)
@@ -914,10 +934,10 @@
           if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
           nodeRecords.delete(node)
           activeRecords.delete(rec)
-          if (!cleared && node.nodeValue === '') node.nodeValue = rec.raw
+          if (!cleared && node.nodeValue === '') writeText(node, rec.raw)
           return
         }
-        if (node.nodeValue !== '' || (rec && (rec.wrap.parentNode !== node.parentNode || rec.wrap.nextSibling !== node))) {
+        if (recolor || node.nodeValue !== '' || (rec && (rec.wrap.parentNode !== node.parentNode || rec.wrap.nextSibling !== node))) {
           applyTextRecord(node, node.nodeValue || rec.raw)
         }
       }
@@ -926,7 +946,7 @@
         for (const rec of activeRecords) {
           if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
           if (rec.textNode.isConnected && rec.textNode.nodeValue === '') {
-            rec.textNode.nodeValue = rec.raw
+            writeText(rec.textNode, rec.raw)
           }
           nodeRecords.delete(rec.textNode)
         }
@@ -1500,7 +1520,6 @@
       const ordinaryRoots = new Set()
       const ordinaryTextNodes = new Set()
       const ordinarySubtrees = new Set()
-      let ordinaryNeedsSweep = false
 
       function walk(root) {
         if (!root) return
@@ -1521,11 +1540,10 @@
         if (!document.body) return
         try {
           const roots = getContentRoots()
+          if (observer) collectMutations(observer.takeRecords(), false)
           const newRoots = new Set(roots.filter(root => !ordinaryRoots.has(root)))
           const rootsChanged = newRoots.size > 0 || roots.length !== ordinaryRoots.size
-          const sweep = ordinaryNeedsSweep || rootsChanged
-          ordinaryNeedsSweep = false
-          if (sweep) {
+          if (rootsChanged) {
             for (const rec of activeRecords) updateTextNode(rec.textNode, roots)
             for (const [original, record] of structureCache) {
               if (!original.isConnected || richBlockRoot(original) !== record.root ||
@@ -1553,8 +1571,6 @@
           }
         } catch (error) {
           console.warn('[dsh-color-text]', error)
-        } finally {
-          if (observer) observer.takeRecords()
         }
       }
 
@@ -1566,42 +1582,18 @@
 
       function refreshAllColors() {
         try {
-          if (observer) {
-            const pending = observer.takeRecords()
-            for (const rec of pending) {
-              if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3 &&
-                  rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 &&
-                  nodeRecords.has(rec.target)) {
-                const old = nodeRecords.get(rec.target)
-                if (old.wrap.parentNode) old.wrap.parentNode.removeChild(old.wrap)
-                nodeRecords.delete(rec.target)
-                activeRecords.delete(old)
-              }
-            }
-          }
-          for (const rec of Array.from(activeRecords)) {
-            if (!rec.textNode.isConnected) {
-              if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
-              nodeRecords.delete(rec.textNode)
-              activeRecords.delete(rec)
-              continue
-            }
-            const currentRaw = rec.textNode.nodeValue !== '' ? rec.textNode.nodeValue : rec.raw
-            applyTextRecord(rec.textNode, currentRaw)
-          }
-          for (const root of getContentRoots()) walk(root)
+          if (observer) collectMutations(observer.takeRecords())
+          const roots = getContentRoots()
+          for (const rec of activeRecords) updateTextNode(rec.textNode, roots, true)
+          for (const root of roots) walk(root)
           if (richEnabled() && richMode() === 'dom') {
             revertRichClones(document)
-            const roots = getContentRoots().concat(Array.from(richPreviewRoots))
-            for (const root of roots) scheduleRichBlocksDom(root)
+            for (const root of roots.concat(Array.from(richPreviewRoots))) scheduleRichBlocksDom(root)
           } else if (richEnabled()) {
             scheduleRichRebuild(0)
           }
         } catch (error) {
           console.warn('[dsh-color-text] refresh failed', error)
-        } finally {
-          // 丢弃本次刷新中插件自己产生的写入，避免被当作宿主清空
-          if (observer) observer.takeRecords()
         }
       }
 
@@ -3933,6 +3925,107 @@
         )
       }
 
+      const CHAT_SLOT = 'conversation.chat.flow'
+      const OWNED_RENDER = '[data-dsh-color-wrap],[data-dsh-rich-clone]'
+
+      function collectTrackedSubtree(node) {
+        if (node.nodeType === 3) {
+          if (nodeRecords.has(node)) ordinaryTextNodes.add(node)
+          return
+        }
+        if (node.nodeType !== 1 || node.matches(OWNED_RENDER)) return
+        if (activeRecords.size) {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+          while (walker.nextNode()) {
+            if (nodeRecords.has(walker.currentNode)) ordinaryTextNodes.add(walker.currentNode)
+          }
+        }
+        if (structureCache.size) {
+          if (structureCache.has(node)) releaseBlockClone(node)
+          for (const block of node.querySelectorAll('[data-dsh-rich-hidden]')) releaseBlockClone(block)
+        }
+      }
+
+      function collectMutations(records, scheduleWork = true) {
+        if (!records.length) return
+        const roots = getContentRoots()
+        const mode = richEnabled() ? richMode() : null
+        const richRoots = mode ? roots.concat(Array.from(richPreviewRoots).filter(root => root.isConnected)) : []
+        let relevant = roots.length !== ordinaryRoots.size || roots.some(root => !ordinaryRoots.has(root))
+        const markRich = block => {
+          if (!block || !block.isConnected || !mode) return
+          if (mode === 'dom') structureDirtyBlocks.add(block)
+          else {
+            richState.cache.delete(block)
+            richDirtyBlocks.add(block)
+          }
+          relevant = true
+        }
+
+        for (const rec of records) {
+          const node = rec.target
+          const target = node.nodeType === 1 ? node : node.parentElement
+          if (rec.type === 'characterData' && isOwnTextWrite(rec)) continue
+          const trackedText = rec.type === 'characterData' && nodeRecords.has(node)
+          if (trackedText && node.nodeValue === '') {
+            externallyCleared.add(node)
+            ordinaryTextNodes.add(node)
+            relevant = true
+          }
+          if (rec.type === 'attributes' && rec.attributeName === 'data-slot') {
+            if (rec.oldValue === CHAT_SLOT || target.getAttribute('data-slot') === CHAT_SLOT) relevant = true
+            continue
+          }
+          if (!target || target.closest(OWNED_RENDER)) continue
+          const inFlow = roots.some(root => root.contains(target))
+          const inRichRoot = richRoots.some(root => root.contains(target))
+
+          if (rec.type === 'characterData') {
+            if (inFlow && (trackedText || node.nodeValue?.includes('[['))) {
+              ordinaryTextNodes.add(node)
+              relevant = true
+            }
+            if (inRichRoot) markRich(target.closest(RICH_BLOCKS))
+          } else if (rec.type === 'childList' && (inFlow || inRichRoot)) {
+            const added = Array.from(rec.addedNodes || [])
+            const removed = Array.from(rec.removedNodes || [])
+            if (added.concat(removed).every(n => n.nodeType === 1 && n.matches(OWNED_RENDER))) continue
+            if (inFlow) {
+              for (const n of removed) collectTrackedSubtree(n)
+              for (const n of added) {
+                if (n.nodeType === 3) ordinaryTextNodes.add(n)
+                else if (n.nodeType === 1 && !n.matches(OWNED_RENDER)) ordinarySubtrees.add(n)
+              }
+              relevant = true
+            }
+            if (mode) {
+              markRich(target.closest(RICH_BLOCKS))
+              if (mode === 'dom') {
+                for (const n of added) if (n.nodeType === 1 && !n.matches(OWNED_RENDER)) queueStructureBlocks(n)
+              }
+            }
+          } else if (rec.type === 'attributes') {
+            if (inFlow && rec.attributeName === 'contenteditable') {
+              collectTrackedSubtree(target)
+              ordinarySubtrees.add(target)
+              relevant = true
+            }
+            if (mode !== 'dom' || (!inRichRoot && !richRoots.some(root => target.contains(root))) ||
+                (rec.attributeName === 'style' &&
+                structureCache.get(target)?.managedStyle === target.getAttribute('style'))) continue
+            for (const root of richRoots) {
+              if (root.contains(target)) structureRoots.add(target)
+              else if (target.contains(root)) structureRoots.add(root)
+              else continue
+              relevant = true
+            }
+            if (inRichRoot) markRich(target.closest(RICH_BLOCKS))
+            for (const block of structureCache.keys()) if (target.contains(block)) releaseBlockClone(block)
+          }
+        }
+        if (relevant && scheduleWork) schedule()
+      }
+
       function apply(ctx) {
         const lifetime = new AbortController()
         hostLifetime = lifetime
@@ -3947,136 +4040,8 @@
 
         const startObserver = () => {
           if (!document.body || observer) return
-          observer = new MutationObserver((records) => {
-            const roots = getContentRoots()
-            const mode = richEnabled() ? richMode() : null
-            for (const rec of records) {
-              const target = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
-              if (!target || target.closest('[data-dsh-color-wrap],[data-dsh-rich-clone]')) continue
-              const inFlow = roots.some(root => root.contains(target))
-              if (rec.type === 'characterData' && inFlow) {
-                const node = rec.target
-                if (nodeRecords.has(node) || node.nodeValue?.includes('[[')) ordinaryTextNodes.add(node)
-              } else if (rec.type === 'childList') {
-                if (inFlow) {
-                  for (const node of rec.addedNodes || []) {
-                    if (node.nodeType === 3) ordinaryTextNodes.add(node)
-                    if (node.nodeType === 1) ordinarySubtrees.add(node)
-                  }
-                  for (const node of rec.removedNodes || []) {
-                    if (node.nodeType !== 1) continue
-                    if (node.matches('[data-dsh-color-wrap],[data-dsh-rich-clone]')) continue
-                    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
-                    while (walker.nextNode()) {
-                      const text = walker.currentNode
-                      const old = nodeRecords.get(text)
-                      if (old) {
-                        if (old.wrap.parentNode) old.wrap.parentNode.removeChild(old.wrap)
-                        if (text.isConnected && text.nodeValue === '') text.nodeValue = old.raw
-                        nodeRecords.delete(text)
-                        activeRecords.delete(old)
-                      }
-                    }
-                    for (const block of Array.from(structureCache.keys())) {
-                      if (node.contains(block)) releaseBlockClone(block)
-                    }
-                  }
-                } else if (Array.from(rec.removedNodes || []).some(node =>
-                  node.nodeType === 1 && Array.from(ordinaryRoots).some(root => node.contains(root)))) ordinaryNeedsSweep = true
-              } else if (rec.type === 'attributes' && (rec.attributeName === 'contenteditable' || rec.attributeName === 'data-slot')) {
-                ordinaryNeedsSweep = true
-                ordinarySubtrees.add(target)
-              }
-            }
-            for (const rec of records) {
-              if (mode !== 'dom' || rec.type !== 'attributes' || rec.target.closest('[data-dsh-rich-clone]')) continue
-              const target = rec.target
-              if (!roots.some(root => root.contains(target) || target.contains(root)) &&
-                  !Array.from(richPreviewRoots).some(root => root.contains(target) || target.contains(root))) continue
-              if (rec.attributeName === 'style' &&
-                  structureCache.get(target)?.managedStyle === target.getAttribute('style')) continue
-              const block = target.closest(RICH_BLOCKS)
-              if (block) structureDirtyBlocks.add(block)
-              const mapped = []
-              for (const r of roots) if (target === r || target.contains(r) || r.contains(target)) mapped.push(r)
-              for (const r of richPreviewRoots) if (target === r || target.contains(r) || r.contains(target)) mapped.push(r)
-              for (const r of mapped) structureRoots.add(r)
-              if (mapped.length === 0) structureDirtyBlocks.delete(block)
-              for (const active of structureCache.keys()) {
-                if (target.contains(active)) releaseBlockClone(active)
-              }
-            }
-            for (const rec of records) {
-              if (rec.type === 'childList' && mode) {
-                const target = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
-                if (!target || !roots.some(root => root.contains(target)) || target.closest('[data-dsh-rich-clone],[data-dsh-color-wrap]')) continue
-                const candidates = []
-                const host = rec.target && (rec.target.nodeType === 1 ? rec.target : rec.target.parentElement)
-                if (host && host.closest) { const b = host.closest(RICH_BLOCKS); if (b) candidates.push(b) }
-                if (rec.addedNodes) {
-                  for (const node of rec.addedNodes) {
-                    if (node.nodeType !== 1 || node.matches('[data-dsh-rich-clone],[data-dsh-color-wrap]')) continue
-                    if (node.matches && node.matches(RICH_BLOCKS)) candidates.push(node)
-                    if (node.querySelectorAll) node.querySelectorAll(RICH_BLOCKS).forEach(b => candidates.push(b))
-                    const near = node.closest && node.closest(RICH_BLOCKS)
-                    if (near) candidates.push(near)
-                  }
-                }
-                for (const blk of candidates) {
-                  if (!blk.isConnected) continue
-                  richState.cache.delete(blk)
-                  if (mode === 'highlight') richDirtyBlocks.add(blk)
-                  if (mode === 'dom') structureDirtyBlocks.add(blk)
-                }
-              }
-              if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3) {
-                if (rec.target.nodeValue === '' && nodeRecords.has(rec.target)) {
-                  externallyCleared.add(rec.target)
-                }
-                const dataBlk = rec.target.parentElement && rec.target.parentElement.closest ? rec.target.parentElement.closest(RICH_BLOCKS) : null
-                if (dataBlk && mode === 'dom' && roots.some(root => root.contains(dataBlk))) structureDirtyBlocks.add(dataBlk)
-              }
-            }
-            const slotChanged = records.some(r => r.type === 'attributes' && r.attributeName === 'data-slot')
-            let relevant = slotChanged || ordinaryNeedsSweep || ordinaryTextNodes.size > 0 || ordinarySubtrees.size > 0
-            for (const rec of records) {
-              const t = rec.target
-              const el = t && t.nodeType === 1 ? t : (t ? t.parentElement : null)
-              if (rec.type === 'attributes' && el && roots.some(root => el.contains(root))) { relevant = true; break }
-              if (el && el.closest && (el.closest('[data-dsh-ct-panel]') || el.closest('[data-dsh-ct-ball]') || el.closest('[data-dsh-ct-ballpanel]'))) {
-                continue
-              }
-              if (roots.length === 0) {
-                let mounted = false
-                if (rec.addedNodes) {
-                  for (const n of rec.addedNodes) {
-                    if (n.nodeType !== 1) continue
-                    if ((n.matches && n.matches('[data-slot="conversation.chat.flow"]')) ||
-                        (n.querySelector && n.querySelector('[data-slot="conversation.chat.flow"]'))) {
-                      mounted = true
-                      break
-                    }
-                  }
-                }
-                if (!mounted) continue
-              } else if (roots[0] !== document.body && el && !roots.some(r => r.contains(el))) {
-                let mounted = false
-                if (rec.addedNodes) {
-                  for (const n of rec.addedNodes) {
-                    if (roots.some(r => n === r || (n.nodeType === 1 && n.contains && n.contains(r)))) {
-                      mounted = true
-                      break
-                    }
-                  }
-                }
-                if (!mounted) continue
-              }
-              relevant = true
-              break
-            }
-            if (relevant) schedule()
-          })
-          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style', 'contenteditable', 'data-slot'] })
+          observer = new MutationObserver(records => collectMutations(records))
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeOldValue: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style', 'contenteditable', 'data-slot'] })
 
           // 监听宿主深/浅色主题切换，实时重算对话文字对比度与 UI 表面色
           let lastDark = isDarkTheme()
@@ -4181,12 +4146,12 @@
             observer.disconnect()
             observer = null
           }
+          ownTextWrites = new WeakMap()
           try { revertRichClones(document) } catch { /* 忽略 */ }
           clearStructureQueue()
           ordinaryRoots.clear()
           ordinaryTextNodes.clear()
           ordinarySubtrees.clear()
-          ordinaryNeedsSweep = false
           richDirtyBlocks.clear()
           for (const t of richTimers) { try { window.clearTimeout(t) } catch { /* 忽略 */ } }
           richTimers.clear()
