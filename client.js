@@ -1566,6 +1566,19 @@
 
       function refreshAllColors() {
         try {
+          if (observer) {
+            const pending = observer.takeRecords()
+            for (const rec of pending) {
+              if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3 &&
+                  rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 &&
+                  nodeRecords.has(rec.target)) {
+                const old = nodeRecords.get(rec.target)
+                if (old.wrap.parentNode) old.wrap.parentNode.removeChild(old.wrap)
+                nodeRecords.delete(rec.target)
+                activeRecords.delete(old)
+              }
+            }
+          }
           for (const rec of Array.from(activeRecords)) {
             if (!rec.textNode.isConnected) {
               if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
@@ -1586,9 +1599,7 @@
           }
         } catch (error) {
           console.warn('[dsh-color-text] refresh failed', error)
-        } finally {
-          if (observer) observer.takeRecords()
-        }
+        } finally { /* 已在上方消费挂起记录 */ }
       }
 
       function previewVisualForRow(r) {
@@ -3333,13 +3344,16 @@
               style: {
                 marginLeft: '40px', padding: '6px 9px', borderRadius: '7px',
                 fontSize: '11.5px', lineHeight: 1.55,
-                color: '#e8b23a',
-                border: '1px solid rgba(232,178,58,.35)',
-                background: 'rgba(232,178,58,.08)',
+                color: 'var(--dsw-alias-text-warning, #b45309)',
+                border: '1px solid rgba(180,83,9,.35)',
+                background: 'rgba(180,83,9,.08)',
               },
             },
-              tr('⚠️ 兼容渲染会明显拖慢整体渲染速度：每个符合条件的段落都要创建副本并重新处理。仅在确实需要跨格式标记时开启，日常使用建议关闭。',
-                 '⚠️ Compatibility rendering noticeably slows overall rendering: eligible blocks are copied and reprocessed. Enable only when cross-format markers are needed; keep it off for everyday use.')),
+              expMode === 'dom'
+                ? tr('⚠️ 兼容渲染会明显拖慢整体速度：结构模式要为每个符合条件的段落创建副本并重新处理。仅在确实需要跨格式标记时开启。',
+                     '⚠️ Compatibility rendering slows overall rendering: structure mode copies and reprocesses every eligible block. Enable only when cross-format markers are needed.')
+                : tr('⚠️ 兼容渲染会略增开销：高亮模式要为一整段计算高亮范围，长会话首次着色仍会变慢。',
+                     '⚠️ Compatibility rendering adds overhead: highlight mode computes ranges across a block; first paint of long conversations is still slower.')),
             h('div', { style: { display: 'grid', gap: '4px', marginLeft: '40px', fontSize: '12px', opacity: expRich ? 1 : 0.5 } },
               [
                 ['highlight', tr('高亮模式', 'Highlight mode'), tr('使用 CSS Highlight API 上色，不移动消息节点；标记括号会以透明方式隐藏，但前后会留出少量空白。较安全。', 'Uses CSS Highlight API. Delimiters are made transparent, leaving a small gap. Safer.')],
@@ -4000,7 +4014,8 @@
                 if (dataBlk && mode === 'dom' && roots.some(root => root.contains(dataBlk))) structureDirtyBlocks.add(dataBlk)
               }
             }
-            let relevant = ordinaryNeedsSweep || ordinaryTextNodes.size > 0 || ordinarySubtrees.size > 0
+            const slotChanged = records.some(r => r.type === 'attributes' && r.attributeName === 'data-slot')
+            let relevant = slotChanged || ordinaryNeedsSweep || ordinaryTextNodes.size > 0 || ordinarySubtrees.size > 0
             for (const rec of records) {
               const t = rec.target
               const el = t && t.nodeType === 1 ? t : (t ? t.parentElement : null)
