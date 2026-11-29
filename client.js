@@ -29,10 +29,13 @@
           const raw = localStorage.getItem(EXPERIMENTAL_KEY)
           if (raw) {
             const data = JSON.parse(raw)
-            return { richMarkers: data && data.richMarkers === true }
+            return {
+              richMarkers: data && data.richMarkers === true,
+              linkEmphasis: data && data.linkEmphasis === true,
+            }
           }
         } catch { /* 忽略 */ }
-        return { richMarkers: false }
+        return { richMarkers: false, linkEmphasis: false }
       }
 
       function saveExperimental(patch) {
@@ -927,20 +930,88 @@
             if (closeRange) closeRange.deleteContents()
             const openRange = makeRange(block, start, innerStart)
             if (openRange) openRange.deleteContents()
-            const inner = makeRange(block, innerStart, end - 2)
+            // 删除分隔符后文本已前移：内部区间从 start（而非 innerStart）开始
+            const openLen = innerStart - start
+            const inner = makeRange(block, start, end - 2 - openLen)
             if (!inner) return
             const frag = inner.extractContents()
             const span = document.createElement('span')
             span.setAttribute('data-dsh-color', color)
             span.setAttribute('data-dsh-color-key', key)
+            span.setAttribute('data-dsh-rich', '1')
             span.style.color = color
             const glow = glowFor(entryBrightness(key), color)
             if (glow) span.style.textShadow = glow
             span.appendChild(frag)
+            span.querySelectorAll('a, a *').forEach(el => {
+              try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
+            })
+            if (linkEmphasisEnabled()) applyLinkEmphasis(span)
             inner.insertNode(span)
           }
         } catch (error) {
           console.warn('[dsh-color-text] rich marker processing failed', error)
+        }
+      }
+
+      function linkEmphasisEnabled() {
+        return loadExperimental().linkEmphasis === true
+      }
+
+      function emphasizeLink(a, baseColor, dark) {
+        try {
+          const mixed = 'color-mix(in srgb, ' + baseColor + ' 70%, ' + (dark ? '#ffffff' : '#000000') + ')'
+          a.style.setProperty('color', mixed, 'important')
+          a.style.setProperty('text-decoration', 'underline', 'important')
+          a.style.setProperty('text-decoration-thickness', '2px', 'important')
+          a.style.setProperty('text-underline-offset', '3px', 'important')
+        } catch { /* 忽略 */ }
+      }
+
+      function applyLinkEmphasis(span) {
+        if (!span) return
+        const base = span.style.color
+        if (!base) return
+        const dark = isDarkTheme()
+        span.querySelectorAll('a').forEach(a => emphasizeLink(a, base, dark))
+        span.querySelectorAll('a *').forEach(el => {
+          try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
+        })
+      }
+
+      function applyLinkEmphasisToRoot(root) {
+        if (!root || !root.querySelectorAll) return
+        root.querySelectorAll('span[data-dsh-rich="1"]').forEach(span => {
+          applyLinkEmphasis(span)
+        })
+      }
+
+      function revertLinkEmphasis(root) {
+        if (!root || !root.querySelectorAll) return
+        root.querySelectorAll('span[data-dsh-rich="1"] a').forEach(a => {
+          try {
+            a.style.setProperty('color', 'inherit', 'important')
+            a.style.removeProperty('text-decoration-thickness')
+            a.style.removeProperty('text-underline-offset')
+            a.style.removeProperty('text-decoration')
+          } catch { /* 忽略 */ }
+        })
+        root.querySelectorAll('span[data-dsh-rich="1"] a *').forEach(el => {
+          try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
+        })
+      }
+
+      function revertRichMarkers(root) {
+        if (!root || !root.querySelectorAll) return
+        const spans = Array.from(root.querySelectorAll('span[data-dsh-rich="1"]'))
+        for (const span of spans) {
+          if (!span.parentNode) continue
+          const key = span.getAttribute('data-dsh-color-key') || ''
+          const frag = document.createDocumentFragment()
+          frag.appendChild(document.createTextNode('[[' + key + ':'))
+          while (span.firstChild) frag.appendChild(span.firstChild)
+          frag.appendChild(document.createTextNode(']]'))
+          span.parentNode.replaceChild(frag, span)
         }
       }
 
@@ -986,7 +1057,10 @@
         if (!document.body) return
         try {
           syncActiveRecords()
-          for (const root of getContentRoots()) walk(root)
+          for (const root of getContentRoots()) {
+            walk(root)
+            scheduleRichBlocks(root)
+          }
         } catch (error) {
           console.warn('[dsh-color-text]', error)
         } finally {
@@ -1489,6 +1563,7 @@
         const [selectedGroupId, setSelectedGroupId] = React.useState('g-default')
         const [colorMenu, setColorMenu] = React.useState(null)
         const [expRich, setExpRich] = React.useState(() => loadExperimental().richMarkers === true)
+        const [expLink, setExpLink] = React.useState(() => loadExperimental().linkEmphasis === true)
         const expPreviewRef = React.useRef(null)
         const [ballEnabled, setBallEnabled] = React.useState(() => loadBallPref().enabled)
         const [ballIcon, setBallIcon] = React.useState(() => loadBallPref().icon)
@@ -1646,7 +1721,8 @@
           if (!el || !expRich) return
           const blocks = el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote')
           blocks.forEach(block => processRichBlock(block))
-        }, [expRich, tab])
+          if (expLink) applyLinkEmphasisToRoot(el)
+        }, [expRich, expLink, tab])
 
         const relTime = ms => {
           if (!ms) return tr('未知', 'unknown')
@@ -2683,6 +2759,15 @@
                   const next = e.target.checked
                   saveExperimental({ richMarkers: next })
                   setExpRich(next)
+                  if (!next) {
+                    revertRichMarkers(expPreviewRef.current)
+                    for (const root of getContentRoots()) revertRichMarkers(root)
+                  } else {
+                    for (const root of getContentRoots()) {
+                      walk(root)
+                      scheduleRichBlocks(root)
+                    }
+                  }
                 },
               }),
               h('span', null,
@@ -2690,6 +2775,30 @@
                 h('span', { style: { display: 'block', opacity: 0.6, fontSize: '11.5px', lineHeight: 1.5 } },
                   tr('开启后，[[红:这段 **加粗** 文字]] 这类跨格式的标记也能整体上色；会对该段做 DOM 包裹，流式输出时可能有轻微延迟。',
                      'Allows markers spanning bold/italic/code/math. Wraps DOM ranges; may add a small delay while streaming.'))),
+            ),
+            h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '12.5px', cursor: 'pointer', opacity: expRich ? 1 : 0.55 } },
+              h('input', {
+                type: 'checkbox',
+                checked: expLink,
+                disabled: !expRich,
+                onChange: e => {
+                  const next = e.target.checked
+                  saveExperimental({ linkEmphasis: next })
+                  setExpLink(next)
+                  if (next) {
+                    applyLinkEmphasisToRoot(expPreviewRef.current)
+                    for (const root of getContentRoots()) applyLinkEmphasisToRoot(root)
+                  } else {
+                    revertLinkEmphasis(expPreviewRef.current)
+                    for (const root of getContentRoots()) revertLinkEmphasis(root)
+                  }
+                },
+              }),
+              h('span', null,
+                tr('让链接更醒目（同色系提亮 + 实线下划线）', 'Emphasize links (lighter tone + solid underline)'),
+                h('span', { style: { display: 'block', opacity: 0.6, fontSize: '11.5px', lineHeight: 1.5 } },
+                  tr('仅在开启上一项后生效；链接文字比周围标记亮一档，并加 2px 实线下划线。',
+                     'Requires the option above. Link text is one step lighter, with a 2px solid underline.'))),
             ),
             h('div', { style: { fontSize: '11.5px', opacity: 0.6 } }, tr('渲染测试（下面的示例会按当前开关实时处理）', 'Live sample (processed with the current setting)')),
             h('div', {
@@ -2709,14 +2818,32 @@
                 h('code', null, 'inline code'),
                 ' 的标记]]'),
               h('p', { style: { margin: 0 } },
-                '[[蓝:公式示例 ',
-                h('span', { style: { fontFamily: 'serif', fontStyle: 'italic' } }, 'E = mc²'),
-                '，还有 ',
-                h('strong', null, '强调'),
+                '[[蓝:积分示例 ',
+                h('span', { style: { fontFamily: 'serif', fontStyle: 'italic' } }, '∫₀^∞ e^(−x²) dx = √π ⁄ 2'),
+                '，矩阵 ',
+                h('span', { style: { fontFamily: 'serif' } }, '[a b; c d]'),
+                '，极限 ',
+                h('span', { style: { fontFamily: 'serif', fontStyle: 'italic' } }, 'lim_{n→∞} (1 + 1/n)ⁿ = e'),
                 ']]'),
               h('ul', { style: { margin: 0, paddingLeft: '20px' } },
                 h('li', null, '[[绿:列表项里也能包住 ', h('strong', null, '粗体'), ']]'),
                 h('li', null, '[[紫:普通行内标记]] 与未包裹的文本')),
+              h('p', { style: { margin: 0 } },
+                '[[青:链接示例：',
+                h('a', { href: 'https://example.com', target: '_blank', rel: 'noreferrer' }, '这是一个链接'),
+                '，以及 ',
+                h('strong', null, '加粗'),
+                '，用来对比强调效果。]]'),
+              h('p', { style: { margin: 0 } },
+                '[[橙:长段落测试：',
+                h('strong', null, '流式输出'),
+                '时，这里的文字会',
+                h('em', null, '分段追加'),
+                '，每一小段都可能带着 ',
+                h('code', null, 'inline code'),
+                ' 和 ',
+                h('span', { style: { fontFamily: 'serif', fontStyle: 'italic' } }, 'Σᵢ xᵢ²'),
+                ' 这样的公式；如果包裹逻辑不够稳，就会出现括号残留、颜色断裂、或者文字被吞掉。这一段故意写长一些，用来模拟真实回复里那种几十个字一句话、偶尔夹加粗和公式的节奏。继续追加：潮水退下去的时候，礁石上的水痕一层一层往下走，像有人拿尺子量过，又像谁不小心把一条线画歪了；风从码头那边过来，带着盐和柴油混在一起的味道。灯塔的光还没亮，但塔身的白漆已经先反了一层灰蓝。有人蹲在缆桩旁边系绳子，动作很慢，慢到你会以为他在等什么；其实他只是在等潮水把船抬起来。]]'),
               h('p', { style: { margin: 0, opacity: 0.75 } },
                 tr('提示：关闭开关后，上面两段应显示原始括号。', 'With the option off, markers above stay literal.')),
             ),
