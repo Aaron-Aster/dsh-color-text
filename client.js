@@ -24,23 +24,27 @@
       const BALL_KEY = 'dsh-color-text:ball'
       const EXPERIMENTAL_KEY = 'dsh-color-text:experimental'
 
+      const EXPERIMENTAL_VERSION = 3
+
       function loadExperimental() {
         try {
           const raw = localStorage.getItem(EXPERIMENTAL_KEY)
           if (raw) {
             const data = JSON.parse(raw)
+            const migrated = !data || data.modeV !== EXPERIMENTAL_VERSION
             return {
               richMarkers: data && data.richMarkers === true,
               linkEmphasis: data && data.linkEmphasis === true,
-              richMode: data && data.richMode === 'dom' ? 'dom' : 'highlight',
+              // 默认结构模式；旧存档一次性迁移，之后尊重用户选择
+              richMode: migrated ? 'dom' : (data.richMode === 'highlight' ? 'highlight' : 'dom'),
             }
           }
         } catch { /* 忽略 */ }
-        return { richMarkers: false, linkEmphasis: false, richMode: 'highlight' }
+        return { richMarkers: false, linkEmphasis: false, richMode: 'dom' }
       }
 
       function saveExperimental(patch) {
-        const next = Object.assign(loadExperimental(), patch)
+        const next = Object.assign(loadExperimental(), patch, { modeV: EXPERIMENTAL_VERSION })
         try { localStorage.setItem(EXPERIMENTAL_KEY, JSON.stringify(next)) } catch { /* 忽略 */ }
         try { window.dispatchEvent(new Event('dsh-color-text:experimental')) } catch { /* 忽略 */ }
         return next
@@ -915,9 +919,9 @@
       }
 
       function makeRangeDom(block, start, end) {
-        const nodes = collectTextNodes(block)
-        const a = pointAt(nodes, start)
-        const b = pointAt(nodes, end)
+        const nodes = collectTextNodesDom(block)
+        const a = pointAtDom(nodes, start)
+        const b = pointAtDom(nodes, end)
         if (!a || !b) return null
         const range = document.createRange()
         range.setStart(a.node, a.offset)
@@ -926,13 +930,13 @@
       }
 
       function processRichBlockDom(block) {
-        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'highlight') !== 'dom') return
+        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
         if (!block || !block.isConnected) return
         if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
         try {
           for (let guard = 0; guard < 40; guard++) {
             if (!block.isConnected) return
-            const nodes = collectTextNodes(block)
+            const nodes = collectTextNodesDom(block)
             const full = nodes.map(n => n.nodeValue).join('')
             if (!full.includes('[[')) return
             RICH_MARK.lastIndex = 0
@@ -944,8 +948,8 @@
               // 未知颜色：跳过该处，避免死循环
               const skip = block.textContent.indexOf(m[0])
               if (skip < 0) return
-              const node = collectTextNodes(block)
-              const tmp = pointAt(node, skip)
+              const node = collectTextNodesDom(block)
+              const tmp = pointAtDom(node, skip)
               if (!tmp) return
               // 用零宽标记临时替换不可行，直接返回避免卡死
               return
@@ -953,13 +957,13 @@
             const start = m.index
             const innerStart = start + key.length + 3
             const end = start + m[0].length
-            const closeRange = makeRange(block, end - 2, end)
+            const closeRange = makeRangeDom(block, end - 2, end)
             if (closeRange) closeRange.deleteContents()
-            const openRange = makeRange(block, start, innerStart)
+            const openRange = makeRangeDom(block, start, innerStart)
             if (openRange) openRange.deleteContents()
             // 删除分隔符后文本已前移：内部区间从 start（而非 innerStart）开始
             const openLen = innerStart - start
-            const inner = makeRange(block, start, end - 2 - openLen)
+            const inner = makeRangeDom(block, start, end - 2 - openLen)
             if (!inner) return
             const frag = inner.extractContents()
             const span = document.createElement('span')
@@ -997,7 +1001,7 @@
         const base = span.style.color
         if (!base) return
         const dark = isDarkTheme()
-        span.querySelectorAll('a').forEach(a => emphasizeLink(a, base, dark))
+        span.querySelectorAll('a').forEach(a => emphasizeLinkDom(a, base, dark))
         span.querySelectorAll('a *').forEach(el => {
           try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
         })
@@ -1041,7 +1045,7 @@
 
       const richDomTimers = new WeakMap()
       function scheduleRichBlocksDom(root) {
-        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'highlight') !== 'dom') return
+        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
         if (!root || !root.querySelectorAll) return
         const blocks = []
         if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
@@ -1051,10 +1055,10 @@
           if (!block.textContent.includes('[[')) continue
           if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
           const old = richDomTimers.get(block)
-          if (old) clearTimeout(old)
-          richDomTimers.set(block, setTimeout(() => {
+          if (old) window.clearTimeout(old)
+          richDomTimers.set(block, window.setTimeout(() => {
             richDomTimers.delete(block)
-            processRichBlock(block)
+            processRichBlockDom(block)
           }, 260))
         }
       }
@@ -1066,7 +1070,7 @@
       const HIGHLIGHT_STYLE_ID = 'dsh-ct-highlight-styles'
 
       function richMode() {
-        return loadExperimental().richMode === 'dom' ? 'dom' : 'highlight'
+        return loadExperimental().richMode === 'highlight' ? 'highlight' : 'dom'
       }
 
       function richEnabled() {
@@ -1146,6 +1150,19 @@
         } catch { return null }
       }
 
+      function lightenHex(hex, dark) {
+        try {
+          const raw = String(hex).replace('#', '')
+          const full = raw.length === 3 ? raw.split('').map(c => c + c).join('') : raw.slice(0, 6)
+          const num = parseInt(full, 16)
+          const r = (num >> 16) & 255, g = (num >> 8) & 255, b = num & 255
+          const target = dark ? 255 : 0
+          const ratio = 0.28
+          const mix = v => Math.round(v + (target - v) * ratio)
+          return '#' + [mix(r), mix(g), mix(b)].map(v => v.toString(16).padStart(2, '0')).join('')
+        } catch { return hex }
+      }
+
       function hashString(input) {
         let h = 0
         for (let i = 0; i < input.length; i++) h = ((h << 5) - h + input.charCodeAt(i)) | 0
@@ -1178,16 +1195,29 @@
         let changed = richState.dirty
         richState.dirty = false
 
-        const addLinkRanges = (block, range, color) => {
+        const addLinkRanges = (block, start, end, color) => {
           if (!linkEmphasis) return
+          const nodes = richTextNodes(block)
+          const offsets = new Map()
+          let acc = 0
+          for (const node of nodes) { offsets.set(node, acc); acc += node.nodeValue.length }
           block.querySelectorAll('a').forEach(a => {
+            const anchorTexts = richTextNodes(a)
+            if (anchorTexts.length === 0) return
+            const first = anchorTexts[0]
+            const last = anchorTexts[anchorTexts.length - 1]
+            if (!offsets.has(first) || !offsets.has(last)) return
+            const aStart = offsets.get(first)
+            const aEnd = offsets.get(last) + last.nodeValue.length
+            if (aEnd <= start || aStart >= end) return
             const ar = document.createRange()
-            try { ar.selectNodeContents(a) } catch { return }
-            if (ar.compareBoundaryPoints(Range.END_TO_START, range) < 0) return
-            if (ar.compareBoundaryPoints(Range.START_TO_END, range) > 0) return
-            const mixed = 'color-mix(in srgb, ' + color + ' 70%, ' + (dark ? '#ffffff' : '#000000') + ')'
-            if (!linkBuckets.has(mixed)) linkBuckets.set(mixed, [])
-            linkBuckets.get(mixed).push(ar)
+            try {
+              ar.setStart(first, 0)
+              ar.setEnd(last, last.nodeValue.length)
+            } catch { return }
+            const tint = lightenHex(color, dark)
+            if (!linkBuckets.has(tint)) linkBuckets.set(tint, [])
+            linkBuckets.get(tint).push(ar)
           })
         }
 
@@ -1199,7 +1229,7 @@
           if (!colorBuckets.has(bucketKey)) colorBuckets.set(bucketKey, { color, ranges: [] })
           for (const range of entry.ranges) {
             colorBuckets.get(bucketKey).ranges.push(range)
-            addLinkRanges(block, range, color)
+            if (entry.start !== undefined && entry.end !== undefined) addLinkRanges(block, entry.start, entry.end, color)
           }
           if (entry.masks) {
             for (const mrange of entry.masks) maskRanges.push(mrange)
@@ -1235,7 +1265,7 @@
             if (!range) continue
             const openRange = richRange(block, m.index, start)
             const closeRange = richRange(block, end, m.index + m[0].length)
-            entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean) })
+            entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean), start, end })
           }
           richState.cache.set(block, { text, childCount, entries })
           for (const entry of entries) pushEntry(block, entry)
@@ -1258,7 +1288,7 @@
           const name = 'dsh-ct-link-' + (index++)
           richState.names.add(name)
           CSS.highlights.set(name, new Highlight(...ranges))
-          rules.push('::highlight(' + name + '){color:' + mixed + ';text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;}')
+          rules.push('::highlight(' + name + '){color:' + mixed + ';text-decoration:underline;}')
         }
         if (maskRanges.length > 0) {
           const maskName = 'dsh-ct-mask'
@@ -1269,7 +1299,7 @@
         applyHighlightCss(rules.join('\n'))
         const firstRange = [...colorBuckets.values()][0] && [...colorBuckets.values()][0].ranges[0]
         console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size +
-          ' masks=' + maskRanges.length + ' names=' + richState.names.size + ' cssLen=' + (richState.styleEl ? richState.styleEl.textContent.length : -1) +
+          ' links=' + linkBuckets.size + ' masks=' + maskRanges.length + ' names=' + richState.names.size + ' cssLen=' + (richState.styleEl ? richState.styleEl.textContent.length : -1) +
           ' sheet=' + Boolean(richState.sheet) + ' firstRange=' + (firstRange ? JSON.stringify(firstRange.toString().slice(0, 24)) : 'none'))
       }
 
@@ -1995,7 +2025,11 @@
           const el = expPreviewRef.current
           if (!expRich) return
           if (expMode === 'dom') {
-            if (el) el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote').forEach(b => processRichBlockDom(b))
+            const cfg = loadExperimental()
+            const blocks = el ? Array.from(el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote')) : []
+            console.info('[dsh-color-text] dom 模式预览：rich=' + cfg.richMarkers + ' mode=' + cfg.richMode + ' blocks=' + blocks.length + ' withMark=' + blocks.filter(b => b.textContent.includes('[[')).length)
+            if (el) blocks.forEach(b => processRichBlockDom(b))
+            console.info('[dsh-color-text] dom 模式包裹结果：wraps=' + (el ? el.querySelectorAll('span[data-dsh-rich="1"]').length : -1))
             if (expLink && el) applyLinkEmphasisDomRoot(el)
           } else {
             scheduleRichRebuild(0)
@@ -3044,7 +3078,12 @@
                       revertRichMarkersDom(root)
                       revertLinkEmphasisDom(root)
                     }
-                  } else if ((loadExperimental().richMode || 'highlight') === 'dom') {
+                    const preview = expPreviewRef.current
+                    if (preview) {
+                      revertRichMarkersDom(preview)
+                      revertLinkEmphasisDom(preview)
+                    }
+                  } else if ((loadExperimental().richMode || 'dom') === 'dom') {
                     for (const root of getContentRoots()) scheduleRichBlocksDom(root)
                   } else {
                     for (const root of getContentRoots()) walk(root)
@@ -3055,13 +3094,13 @@
               h('span', null,
                 tr('兼容 Markdown / LaTeX 的标记渲染', 'Render markers that span Markdown/LaTeX'),
                 h('span', { style: { display: 'block', opacity: 0.6, fontSize: '11.5px', lineHeight: 1.5 } },
-                  tr('开启后，[[红:这段 **加粗** 文字]] 这类跨格式的标记也能整体上色；会对该段做 DOM 包裹，流式输出时可能有轻微延迟。',
-                     'Allows markers spanning bold/italic/code/math. Wraps DOM ranges; may add a small delay while streaming.'))),
+                  tr('开启后，[[红:这段 **加粗** 文字]] 这类跨格式的标记也能整体上色。默认结构模式（排版干净）；若流式输出出现问题，可切到高亮模式规避。',
+                     'Allows markers spanning bold/italic/code/math. Structure mode is default; switch to highlight mode if streaming misbehaves.'))),
             ),
             h('div', { style: { display: 'grid', gap: '4px', marginLeft: '40px', fontSize: '12px', opacity: expRich ? 1 : 0.5 } },
               [
-                ['highlight', tr('高亮模式（默认）', 'Highlight mode'), tr('使用 CSS Highlight API 上色，不移动消息节点；标记括号会以透明方式隐藏，但前后会留出少量空白。较安全。', 'Uses CSS Highlight API. Delimiters are made transparent, leaving a small gap. Safer.')],
-                ['dom', tr('结构模式', 'Structure mode'), tr('直接包裹消息节点，括号被真正删除、排版最干净；但会移动 React 管理的节点，流式输出时可能出错。', 'Wraps DOM nodes so delimiters are truly removed. May break React streaming.')],
+                ['highlight', tr('高亮模式', 'Highlight mode'), tr('使用 CSS Highlight API 上色，不移动消息节点；标记括号会以透明方式隐藏，但前后会留出少量空白。较安全。', 'Uses CSS Highlight API. Delimiters are made transparent, leaving a small gap. Safer.')],
+                ['dom', tr('结构模式（默认）', 'Structure mode (default)'), tr('直接包裹消息节点，括号被真正删除、排版最干净；但会移动 React 管理的节点，流式输出时可能出错。', 'Wraps DOM nodes so delimiters are truly removed. May break React streaming.')],
               ].map(([value, label, hint]) => h('label', {
                 key: value,
                 title: hint,
