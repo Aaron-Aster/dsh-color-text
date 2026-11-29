@@ -1,0 +1,49 @@
+# Changelog
+
+## 2.0.7 (2026-11-29)
+
+- 插件图标换回原来的深色磁贴位图 `icon.png`（`icon.svg` 保留在包内，仅文档/预览使用）
+
+## 2.0.6 (2026-11-29)
+
+- 自建设置窗口真正改用不透明表面（之前仍在用半透明 `--dsw-alias-bg-layer-1`），与预览面板统一
+
+## 2.0.5 (2026-11-29)
+
+- 自建设置窗口、预览面板、悬浮球面板统一为同一张不透明表面（深色 #191b21 / 浅色 #f6f7f9），不再透出背景文字
+- 颜色下拉等小浮层同步统一
+
+## 2.0.4 (2026-11-29)
+
+- 修复亮度滑条拖不动：palette 事件不再重建行（保留行 id），拖拽不会因行重挂载而中断
+- 自建设置窗口与预览面板统一为略实表面（深色 rgba(21,23,29,.965) / 浅色 rgba(247,248,250,.965) + 模糊）
+
+## 2.0.3 (2026-11-29)
+
+- 自建设置窗口背景改回主题令牌 + 模糊，不再接近不透明，介于原生窗口与纯实色之间
+- 亮度滑条在 pointerdown 阶段阻断外层冒泡，避免被窗口/浮层抢走拖拽
+
+## 2.0.2 (2026-11-29)
+
+- 预览浮层改经 React portal 挂到 `document.body`，修复原生设置窗口打开时预览被设置窗口盖住（shell.overlay 层叠上下文问题）
+- 无 react-dom 时自动回退为原有槽位渲染
+
+## 2.0.1 (2026-11-29)
+
+- 修复客户端未声明 `locale` 注入导致启动报 `cannot get property "locale" without inject`、插件列表整块加载失败
+
+## 2.0.0
+
+### Release Highlights
+- **Marketplace & Localization Ready**: Added `locale/zh.json`, `locale/en.json`, `docs/DETAIL.md`, `docs/DETAIL.zh.md`, `docs/preview.svg` (640×300 pure-path vector graphic), vector `icon.svg`, `"private": false`, `"exports"`, `"files"` whitelist, and `dsh.client.inject: ["@deepseek-ai/dsh-client-ui-conversation"]`.
+- **Full Light & Dark Theme Support**: Replaced all hardcoded dark surfaces with official `--dsw-alias-*` CSS tokens, added live theme-change observer, and introduced OKLCH-based `autoLightContrast` protection so bright colors (`#ffffff`, `#ffff00`, `#00ffff`) remain readable on light backgrounds.
+- **Pure React `shell.overlay` Preview**: Migrated the docked preview panel from imperative `document.body.appendChild` to a declarative React `PreviewOverlay` slot with stack-based multi-window ownership (`panelStack`) and automatic inline fallback.
+- **Cold-Start Presets, Bilingual Prompts & Quick Session Switcher**: Added 4 one-click rule presets, `zh`/`en` prompt template switch (`promptLang`), bilingual UI labels, accessible `role="switch"` controls, and current-session rule-group quick toggles inside the floating ball popup.
+- **Zip-Bomb-Safe Exact Session Scanner & Security Tightening**: Added frame-size filtered (`<=16KB` compressed, `<=64KB` uncompressed) `.zstd` reverse-frame title extraction with persistent incremental cache, strict port-level `Origin === Host` validation, deduplicated palette menu keys, and strict empty-palette rule filtering (`validColors.has`).
+- **75%+ Smaller Package Footprint**: Replaced 119KB `icon.png` and 64KB base64 PNG ball icons with crisp vector SVGs, and added a zero-dependency automated test suite (`npm test`).
+
+## 1.6.3
+
+- Scoped configuration patches (`scope: 'palette' | 'model'`) and serialized atomic Host writes (`configWriteChain`).
+- Loopback/CSRF security gate (`Host`, `Origin`, `Sec-Fetch-Site`, `X-DSH-Color-Text`).
+- Companion `Text` node architecture for React streaming safety and `conversation.chat.flow` scoped `MutationObserver`.

@@ -1,0 +1,55 @@
+{
+  "name": "dsh-color-text",
+  "version": "2.0.7",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "author": "Aaron",
+  "description": "Inline colored text and per-session semantic highlighting rules for DeepSeek Harness.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "color",
+    "highlight",
+    "prompt"
+  ],
+  "icon": "icon.png",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.png",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "AUDIT.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node tests/run-tests.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

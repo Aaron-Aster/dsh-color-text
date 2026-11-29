@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Color text",
+    "description": "Renders [[color:text]] and [[#hex:text]] markers as inline colored text in chat replies. Includes OKLCH perceptual brightness, >100% soft neon glow, automatic light-theme contrast protection, one-click semantic rule presets, per-session system prompt injection, and a quick-access floating ball. (Limitation: markers cannot span across separate inline Markdown elements such as bold or links; code blocks and inputs are skipped.)",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,5 @@
+# dsh-color-text bundle patch：注册 Host 侧配置存储与按会话系统提示注入（客户端视图通过 ./client 加载）。
+- insert:
+    - id: dsh-color-text
+      name: 'dsh-color-text'
+      config: {}
