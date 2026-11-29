@@ -690,29 +690,29 @@ await test('2. Host security gate blocks cross-origin, cross-port, DNS rebinding
     }
 
     // POST -> 405
-    const r405 = await callRoute('/dsh-color-text/config.json', { method: 'POST', headers: { host: '127.0.0.1:43120' } })
+    const r405 = await callRoute('/api/dsh-color-text/config.json', { method: 'POST', headers: { host: '127.0.0.1:43120' } })
     assert.equal(r405.status, 405)
     assert.equal(r405.headers.allow, 'GET, PUT')
 
     // DNS rebinding Host -> 403
-    const rHost = await callRoute('/dsh-color-text/config.json', { headers: { host: 'attacker.evil.com' } })
+    const rHost = await callRoute('/api/dsh-color-text/config.json', { headers: { host: 'attacker.evil.com' } })
     assert.equal(rHost.status, 403)
 
     // Sec-Fetch-Site: cross-site -> 403
-    const rFetchSite = await callRoute('/dsh-color-text/config.json', {
+    const rFetchSite = await callRoute('/api/dsh-color-text/config.json', {
       headers: { host: '127.0.0.1:43120', 'sec-fetch-site': 'cross-site' },
     })
     assert.equal(rFetchSite.status, 403)
 
     // Cross-port localhost Origin -> 403 (strict port check)
-    const rCrossPort = await callRoute('/dsh-color-text/config.json', {
+    const rCrossPort = await callRoute('/api/dsh-color-text/config.json', {
       headers: { host: '127.0.0.1:43120', origin: 'http://127.0.0.1:8080' },
     })
     assert.equal(rCrossPort.status, 403)
     assert.equal(rCrossPort.data.error, 'origin mismatch')
 
     // Missing custom header on PUT -> 403
-    const rNoHeader = await callRoute('/dsh-color-text/config.json', {
+    const rNoHeader = await callRoute('/api/dsh-color-text/config.json', {
       method: 'PUT',
       headers: { host: '127.0.0.1:43120', 'content-type': 'application/json' },
       body: JSON.stringify({ scope: 'palette', palette: [] }),
@@ -721,7 +721,7 @@ await test('2. Host security gate blocks cross-origin, cross-port, DNS rebinding
 
     // Oversized body (>256KB) -> 413
     const huge = JSON.stringify({ pad: 'x'.repeat(270 * 1024) })
-    const rHuge = await callRoute('/dsh-color-text/config.json', {
+    const rHuge = await callRoute('/api/dsh-color-text/config.json', {
       method: 'PUT',
       headers: { host: '127.0.0.1:43120', 'content-type': 'application/json', 'x-dsh-color-text': '1' },
       body: huge,
@@ -764,10 +764,10 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
     hostMod.apply(ctx)
 
     async function putJson(payload) {
-      const handler = routes.get('/dsh-color-text/config.json')
+      const handler = routes.get('/api/dsh-color-text/config.json')
       const req = new EventEmitter()
       req.method = 'PUT'
-      req.url = '/dsh-color-text/config.json'
+      req.url = '/api/dsh-color-text/config.json'
       req.headers = {
         host: '127.0.0.1:43120',
         origin: 'http://127.0.0.1:43120',
@@ -899,11 +899,11 @@ await test('4. Zip-bomb-safe zstd reverse scanner resolves head, mid-file & tail
 
     const req = new EventEmitter()
     req.method = 'GET'
-    req.url = '/dsh-color-text/sessions.json'
+    req.url = '/api/dsh-color-text/sessions.json'
     req.headers = { host: '127.0.0.1:43120' }
     let rawOut = ''
     const t0 = performance.now()
-    await routes.get('/dsh-color-text/sessions.json')(req, { statusCode: 200, setHeader() {}, end(s) { rawOut = s } })
+    await routes.get('/api/dsh-color-text/sessions.json')(req, { statusCode: 200, setHeader() {}, end(s) { rawOut = s } })
     const elapsed = performance.now() - t0
     const parsed = JSON.parse(rawOut)
 

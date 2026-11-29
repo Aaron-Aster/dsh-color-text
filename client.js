@@ -18,8 +18,8 @@
       const previewPortalAvailable = Boolean(ReactDOM && typeof ReactDOM.createPortal === 'function')
       const name = 'dsh-color-text'
       const STORE_KEY = 'dsh-color-text:palette'
-      const HOST_CONFIG_URL = '/dsh-color-text/config.json'
-      const HOST_SESSIONS_URL = '/dsh-color-text/sessions.json'
+      const HOST_CONFIG_URL = '/api/dsh-color-text/config.json'
+      const HOST_SESSIONS_URL = '/api/dsh-color-text/sessions.json'
       const HOST_HEADERS = { 'x-dsh-color-text': '1' }
       const BALL_KEY = 'dsh-color-text:ball'
       const EXPERIMENTAL_KEY = 'dsh-color-text:experimental'
@@ -972,7 +972,11 @@
       }
 
       function buildRichHighlights() {
-        if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight !== 'function') return
+        const supported = typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight === 'function'
+        if (!supported) {
+          console.warn('[dsh-color-text] 当前宿主不支持 CSS Highlight API，跨格式标记保持原文')
+          return
+        }
         if (!richEnabled()) { clearRichHighlights(); return }
         const linkEmphasis = linkEmphasisEnabled()
         const dark = isDarkTheme()
@@ -1058,6 +1062,7 @@
           rules.push('::highlight(' + name + '){color:' + mixed + ';text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;}')
         }
         style.textContent = rules.join('\n')
+        console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size)
       }
 
       function scheduleRichRebuild(delay) {
@@ -2845,7 +2850,19 @@
                   tr('仅在开启上一项后生效；链接文字比周围标记亮一档，并加 2px 实线下划线。',
                      'Requires the option above. Link text is one step lighter, with a 2px solid underline.'))),
             ),
-            h('div', { style: { fontSize: '11.5px', opacity: 0.6 } }, tr('渲染测试（下面的示例会按当前开关实时处理）', 'Live sample (processed with the current setting)')),
+            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('div', { style: { fontSize: '11.5px', opacity: 0.6 } }, tr('渲染测试（下面的示例会按当前开关实时处理）', 'Live sample (processed with the current setting)')),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  console.info('[dsh-color-text] 手动重建：rich=' + expRich + ' link=' + expLink)
+                  for (const root of getContentRoots()) walk(root)
+                  richState.cache = new WeakMap()
+                  scheduleRichRebuild(0)
+                },
+                style: Object.assign({}, inputStyle, { cursor: 'pointer', fontSize: '11.5px', padding: '2px 8px' }),
+              }, tr('重新应用', 'Re-apply')),
+            ),
             h('div', {
               ref: expPreviewRef,
               style: {

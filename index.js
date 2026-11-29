@@ -20,8 +20,8 @@ export const inject = ['connection']
 const SECTION_NAME = 'dsh-color-text/model-usage'
 const VARIABLE_NAME = 'dsh_color_usage'
 const SECTION_ORDER = 700
-const ROUTE_CONFIG = '/dsh-color-text/config.json'
-const ROUTE_SESSIONS = '/dsh-color-text/sessions.json'
+const ROUTE_CONFIG = '/api/dsh-color-text/config.json'
+const ROUTE_SESSIONS = '/api/dsh-color-text/sessions.json'
 const CUSTOM_HEADER = 'x-dsh-color-text'
 
 const MAX_BODY = 256 * 1024
