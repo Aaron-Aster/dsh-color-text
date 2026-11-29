@@ -364,6 +364,9 @@
       let hostPaletteLoaded = false
       let hostRev = 0
       let paletteRetryPending = false
+      let paletteRetryCount = 0
+      let paletteRetryTimer = 0
+      let modelConflictPending = false
 
       function loadBallPref() {
         try {
@@ -411,6 +414,7 @@
         if (!data || !data.config) return
         const cfg = data.config
         if (Number.isInteger(cfg.rev) && cfg.rev >= 0) hostRev = cfg.rev
+        if (options.updateModel !== false) modelConflictPending = false
         if (options.updateModel !== false) {
           userConfig = {
             enabled: cfg.enabled !== false,
@@ -484,7 +488,8 @@
 
       // 分片提交调色板与浅色自适应开关：绝不覆盖磁盘上的规则组
       let palettePushTimer = 0
-      function pushPaletteToHost() {
+      function pushPaletteToHost(isRetry) {
+        if (!isRetry) paletteRetryCount = 0
         return new Promise(resolve => {
           const run = async () => {
             palettePushTimer = 0
@@ -512,9 +517,14 @@
                   const conflict = await res.json()
                   if (conflict && conflict.config && Number.isInteger(conflict.config.rev)) {
                     hostRev = conflict.config.rev
-                    if (!paletteRetryPending) {
+                    if (paletteRetryCount < 1) {
+                      paletteRetryCount++
                       paletteRetryPending = true
-                      window.setTimeout(() => { paletteRetryPending = false; pushPaletteToHost() }, 400)
+                      paletteRetryTimer = window.setTimeout(() => {
+                        paletteRetryPending = false
+                        paletteRetryTimer = 0
+                        pushPaletteToHost(true)
+                      }, 400)
                     }
                   }
                 } catch { /* 忽略 */ }
@@ -532,6 +542,10 @@
 
       // 分片提交模型规则组：用后端清洗后的 config 回刷前端，保证前后端严格一致
       async function pushModelToHost(nextModel) {
+        if (modelConflictPending) {
+          try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
+          return null
+        }
         try {
           const res = await fetch(HOST_CONFIG_URL, {
             method: 'PUT',
@@ -547,10 +561,7 @@
           })
           if (!res.ok) {
             if (res.status === 409) {
-              try {
-                const conflict = await res.json()
-                if (conflict && conflict.config && Number.isInteger(conflict.config.rev)) hostRev = conflict.config.rev
-              } catch { /* 忽略 */ }
+              modelConflictPending = true
               try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
             }
             return null
@@ -1078,9 +1089,11 @@
 
       function releaseBlockClone(block) {
         const cached = structureCache.get(block)
+        if (!cached && !structureOriginalAttrs.has(block)) return
         if (cached && cached.clone.parentNode) cached.clone.parentNode.removeChild(cached.clone)
         structureCache.delete(block)
         restoreStructureOriginal(block)
+        structureOriginalAttrs.delete(block)
       }
 
       function revertRichClones(root) {
@@ -1099,6 +1112,8 @@
         if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
         if (!block || !block.isConnected) return
         if (block.hasAttribute && block.hasAttribute('data-dsh-rich-clone')) return
+        if (block.getAttribute('aria-hidden') === 'true' && !structureOriginalAttrs.has(block)) return
+        if (block.style && block.style.display === 'none' && !structureOriginalAttrs.has(block)) return
         if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) { releaseBlockClone(block); return }
         if (block.querySelector && block.querySelector('button,input,textarea,select')) { releaseBlockClone(block); return }
         if (!block.textContent.includes('[[')) { releaseBlockClone(block); return }
@@ -1122,10 +1137,17 @@
         const next = block.cloneNode(true)
         next.removeAttribute('id')
         next.removeAttribute('data-dsh-rich-hidden')
-        next.removeAttribute('aria-hidden')
+        const savedBefore = structureOriginalAttrs.get(block)
+        if (savedBefore) {
+          if (savedBefore.display) next.style.setProperty('display', savedBefore.display, savedBefore.priority || '')
+          else next.style.removeProperty('display')
+          if (savedBefore.hasAria) next.setAttribute('aria-hidden', savedBefore.aria)
+          else next.removeAttribute('aria-hidden')
+        } else {
+          next.removeAttribute('aria-hidden')
+        }
         delete next.dataset.dshRichPrevDisplay
         delete next.dataset.dshRichPrevAriaHidden
-        next.style.removeProperty('display')
         next.setAttribute('data-dsh-rich-clone', '1')
         next.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'))
         next.style.visibility = 'hidden'
@@ -1174,7 +1196,7 @@
         root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
         for (const block of blocks) {
           if (!block.isConnected) continue
-          if (block.querySelector && block.querySelector('p,div,ul,ol,table,blockquote')) continue
+          if (block.querySelector && block.querySelector('p,div,ul,ol,table,blockquote')) { releaseBlockClone(block); continue }
           if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
           if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
           const old = richDomTimers.get(block)
@@ -2170,6 +2192,8 @@
         }
 
         React.useEffect(() => { loadSessions(false) }, [])
+
+        React.useEffect(() => { fetchHostConfig() }, [])
 
         React.useEffect(() => {
           const el = expPreviewRef.current
@@ -3841,6 +3865,11 @@
           observer = new MutationObserver((records) => {
             const roots = getContentRoots()
             for (const rec of records) {
+              if (rec.type === 'childList' && rec.target) {
+                const host = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
+                const blk = host && host.closest ? host.closest(RICH_BLOCKS) : null
+                if (blk) richState.cache.delete(blk)
+              }
               if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3) {
                 if (rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 && nodeRecords.has(rec.target)) {
                   externallyCleared.add(rec.target)

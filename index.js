@@ -206,6 +206,7 @@ function applyPatch(prev, body) {
     }, meta)
   }
   if (!src.scope) {
+    if (!Array.isArray(src.palette) || !Array.isArray(src.groups)) throw new Error('full replace requires palette and groups arrays')
     const next = sanitize(src)
     next.paletteInitialized = true
     next.rev = (prev.rev || 0) + 1
