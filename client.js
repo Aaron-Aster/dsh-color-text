@@ -1135,9 +1135,13 @@
       function processRichBlockDom(block) {
         const root = block && block.isConnected && richBlockRoot(block)
         const record = structureCache.get(block)
+        if (block.closest('[data-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) {
+          releaseBlockClone(block)
+          return
+        }
         if (!richEnabled() || richMode() !== 'dom' || !root ||
             block.closest(SKIP_SELECTOR + ',[data-dsh-rich-clone],pre,code') ||
-            (!isRichLeaf(block) && block.tagName !== 'LI') || block.hasAttribute('id') ||
+            !isRichLeaf(block) || block.hasAttribute('id') ||
             block.querySelector('button,input,textarea,select,[role="button"],[contenteditable],[id]') ||
             !block.textContent.includes('[[') ||
             block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) {
@@ -1152,26 +1156,11 @@
         const parent = block.parentNode
         const clone = block.cloneNode(true)
         clone.setAttribute('data-dsh-rich-clone', '1')
-        const detachedBlocks = []
-        if (clone.tagName === 'LI') {
-          const kids = Array.from(clone.childNodes)
-          const firstBlockIdx = kids.findIndex(n => n.nodeType === 1 && /^(UL|OL|DIV|TABLE|P)$/.test(n.tagName))
-          if (firstBlockIdx > 0) {
-            for (let i = clone.childNodes.length - 1; i >= firstBlockIdx; i--) {
-              const node = clone.childNodes[i]
-              if (node.nodeType === 1 && /^(UL|OL|DIV|TABLE|P)$/.test(node.tagName)) {
-                detachedBlocks.unshift(node)
-                clone.removeChild(node)
-              }
-            }
-          }
-        }
         const visibility = clone.style.getPropertyValue('visibility')
         const visibilityPriority = clone.style.getPropertyPriority('visibility')
         clone.style.setProperty('visibility', 'hidden', 'important')
         parent.insertBefore(clone, block.nextSibling)
         processRichBlockCore(clone)
-        for (const node of detachedBlocks) clone.appendChild(node)
         if (!clone.querySelector('span[data-dsh-rich="1"]')) {
           parent.removeChild(clone)
           return
@@ -1194,7 +1183,7 @@
       let structureTimer = 0
 
       function runStructurePass() {
-        structureTimer = 0
+        if (structureTimer) { richTimers.delete(structureTimer); structureTimer = 0 }
         const onlyDirty = structureDirtyBlocks.size > 0
         for (const root of structureRoots) {
           if (!root || !root.isConnected) continue
@@ -1212,6 +1201,7 @@
             processRichBlockDom(block)
           }
         }
+        for (const block of Array.from(structureDirtyBlocks)) if (!block.isConnected) structureDirtyBlocks.delete(block)
         structureDirtyBlocks.clear()
         structureRoots = new Set()
       }
@@ -1219,7 +1209,6 @@
       function scheduleRichBlocksDom(root) {
         if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
         if (!root || !root.querySelectorAll) return
-        if (root.querySelector('[data-streaming="true"],[aria-busy="true"]')) return
         structureRoots.add(root)
         if (structureTimer) return
         structureTimer = window.setTimeout(runStructurePass, 220)
@@ -3915,17 +3904,32 @@
               }
             }
             for (const rec of records) {
-              if (rec.type === 'childList' && rec.target) {
-                const host = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
-                const blk = host && host.closest ? host.closest(RICH_BLOCKS) : null
-                if (blk) { richState.cache.delete(blk); richDirtyBlocks.add(blk); structureDirtyBlocks.add(blk) }
+              if (rec.type === 'childList') {
+                const candidates = []
+                const host = rec.target && (rec.target.nodeType === 1 ? rec.target : rec.target.parentElement)
+                if (host && host.closest) { const b = host.closest(RICH_BLOCKS); if (b) candidates.push(b) }
+                if (rec.addedNodes) {
+                  for (const node of rec.addedNodes) {
+                    if (node.nodeType !== 1) continue
+                    if (node.matches && node.matches(RICH_BLOCKS)) candidates.push(node)
+                    if (node.querySelectorAll) node.querySelectorAll(RICH_BLOCKS).forEach(b => candidates.push(b))
+                    const near = node.closest && node.closest(RICH_BLOCKS)
+                    if (near) candidates.push(near)
+                  }
+                }
+                for (const blk of candidates) {
+                  if (!blk.isConnected) continue
+                  richState.cache.delete(blk)
+                  if (richMode() === 'highlight') richDirtyBlocks.add(blk)
+                  if (richMode() === 'dom') structureDirtyBlocks.add(blk)
+                }
               }
               if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3) {
                 if (rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 && nodeRecords.has(rec.target)) {
                   externallyCleared.add(rec.target)
                 }
                 const dataBlk = rec.target.parentElement && rec.target.parentElement.closest ? rec.target.parentElement.closest(RICH_BLOCKS) : null
-                if (dataBlk) structureDirtyBlocks.add(dataBlk)
+                if (dataBlk && richMode() === 'dom') structureDirtyBlocks.add(dataBlk)
               }
             }
             let relevant = structureCache.size > 0 && records.some(rec => rec.removedNodes && rec.removedNodes.length)
@@ -4072,6 +4076,10 @@
             observer = null
           }
           try { revertRichClones(document) } catch { /* 忽略 */ }
+          if (structureTimer) { try { window.clearTimeout(structureTimer) } catch { /* 忽略 */ } structureTimer = 0 }
+          structureRoots = new Set()
+          structureDirtyBlocks.clear()
+          richDirtyBlocks.clear()
           for (const t of richTimers) { try { window.clearTimeout(t) } catch { /* 忽略 */ } }
           richTimers.clear()
           try { if (CSS.highlights) CSS.highlights.delete('dsh-ct-selftest') } catch { /* 忽略 */ }
