@@ -3329,10 +3329,21 @@
                   tr('开启后，[[红:这段 **加粗** 文字]] 这类跨格式的标记也能整体上色。默认结构模式（排版干净）；若流式输出出现问题，可切到高亮模式规避。',
                      'Allows markers spanning bold/italic/code/math. Structure mode is default; switch to highlight mode if streaming misbehaves.'))),
             ),
+            h('div', {
+              style: {
+                marginLeft: '40px', padding: '6px 9px', borderRadius: '7px',
+                fontSize: '11.5px', lineHeight: 1.55,
+                color: '#e8b23a',
+                border: '1px solid rgba(232,178,58,.35)',
+                background: 'rgba(232,178,58,.08)',
+              },
+            },
+              tr('⚠️ 兼容渲染会明显拖慢整体渲染速度：每个符合条件的段落都要创建副本并重新处理。仅在确实需要跨格式标记时开启，日常使用建议关闭。',
+                 '⚠️ Compatibility rendering noticeably slows overall rendering: eligible blocks are copied and reprocessed. Enable only when cross-format markers are needed; keep it off for everyday use.')),
             h('div', { style: { display: 'grid', gap: '4px', marginLeft: '40px', fontSize: '12px', opacity: expRich ? 1 : 0.5 } },
               [
                 ['highlight', tr('高亮模式', 'Highlight mode'), tr('使用 CSS Highlight API 上色，不移动消息节点；标记括号会以透明方式隐藏，但前后会留出少量空白。较安全。', 'Uses CSS Highlight API. Delimiters are made transparent, leaving a small gap. Safer.')],
-                ['dom', tr('结构模式（默认）', 'Structure mode (default)'), tr('在流式结束后为可见段落创建副本并移除分隔符。含交互控件或元素 ID 的段落保留原文。', 'Uses a copy of eligible visible blocks after streaming and removes the delimiters. Blocks with interactive controls or element IDs stay literal.')],
+                ['dom', tr('结构模式（默认）', 'Structure mode (default)'), tr('在流式结束后为可见段落创建副本并移除分隔符；较慢。含交互控件或元素 ID 的段落保留原文。', 'Copies eligible blocks after streaming and removes delimiters; slower. Blocks with controls or IDs stay literal.')],
               ].map(([value, label, hint]) => h('label', {
                 key: value,
                 title: hint,

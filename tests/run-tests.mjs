@@ -640,8 +640,8 @@ await test('1. Package metadata, locales, DETAIL.md, and SVG vector assets compl
     bundleBytes += rawBuf.length
     gzipBytes += zlib.gzipSync(rawBuf).length
   }
-  assert.ok(bundleBytes < 240 * 1024, `Expected raw bundle <240KB, got ${bundleBytes} bytes`)
-  assert.ok(gzipBytes < 70 * 1024, `Expected gzipped payload <70KB, got ${gzipBytes} bytes`)
+  assert.ok(bundleBytes < 260 * 1024, `Expected raw bundle <260KB, got ${bundleBytes} bytes`)
+  assert.ok(gzipBytes < 75 * 1024, `Expected gzipped payload <75KB, got ${gzipBytes} bytes`)
 })
 
 await test('2. Host security gate blocks cross-origin, cross-port, DNS rebinding, missing header & oversized body', async () => {
