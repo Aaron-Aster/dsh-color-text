@@ -1140,7 +1140,7 @@
         const record = structureCache.get(block)
         if (!richEnabled() || richMode() !== 'dom' || !root ||
             block.closest(SKIP_SELECTOR + ',[data-dsh-rich-clone],pre,code') ||
-            !isRichLeaf(block) || block.hasAttribute('id') ||
+            (!isRichLeaf(block) && block.tagName !== 'LI') || block.hasAttribute('id') ||
             block.querySelector('button,input,textarea,select,[role="button"],[contenteditable],[id]') ||
             !block.textContent.includes('[[') ||
             block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) {
@@ -1155,11 +1155,26 @@
         const parent = block.parentNode
         const clone = block.cloneNode(true)
         clone.setAttribute('data-dsh-rich-clone', '1')
+        const detachedBlocks = []
+        if (clone.tagName === 'LI') {
+          const kids = Array.from(clone.childNodes)
+          const firstBlockIdx = kids.findIndex(n => n.nodeType === 1 && /^(UL|OL|DIV|TABLE|P)$/.test(n.tagName))
+          if (firstBlockIdx > 0) {
+            for (let i = clone.childNodes.length - 1; i >= firstBlockIdx; i--) {
+              const node = clone.childNodes[i]
+              if (node.nodeType === 1 && /^(UL|OL|DIV|TABLE|P)$/.test(node.tagName)) {
+                detachedBlocks.unshift(node)
+                clone.removeChild(node)
+              }
+            }
+          }
+        }
         const visibility = clone.style.getPropertyValue('visibility')
         const visibilityPriority = clone.style.getPropertyPriority('visibility')
         clone.style.setProperty('visibility', 'hidden', 'important')
         parent.insertBefore(clone, block.nextSibling)
         processRichBlockCore(clone)
+        for (const node of detachedBlocks) clone.appendChild(node)
         if (!clone.querySelector('span[data-dsh-rich="1"]')) {
           parent.removeChild(clone)
           return
