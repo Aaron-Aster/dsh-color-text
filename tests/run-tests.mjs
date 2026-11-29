@@ -543,6 +543,7 @@ function createClientEnv(initialUrl = 'http://127.0.0.1:43120/#/chat/session-abc
 
   const context = vm.createContext({
     window: win,
+    AbortController,
     document: doc,
     localStorage,
     navigator: { language: 'zh-CN', clipboard: { writeText: async () => {} } },
@@ -738,7 +739,7 @@ await test('2. Host security gate blocks cross-origin, cross-port, DNS rebinding
   }
 })
 
-await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & empty-palette zero-injection', async () => {
+await test('3. Host revision conflicts, serialized writes, bilingual prompts & empty-palette zero-injection', async () => {
   const tmpHome = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-ct-race-'))
   const prevHome = process.env.DSH_HOME
   process.env.DSH_HOME = tmpHome
@@ -839,6 +840,27 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
 
     const subPrompt = registeredVarFn({ agent: { id: 'session-12345678abcd', session: { header: { delegationDepth: 1 } } } })
     assert.equal(subPrompt, '', 'Subagents must receive zero prompt injection when ignoreSubagents is true')
+
+    // A malformed partition must not replace stored rules or colors.
+    const configFile = path.join(tmpHome, 'storages/dsh-color-text.json')
+    const beforeInvalidWrites = await fsp.readFile(configFile, 'utf8')
+    for (const malformed of [
+      { scope: 'model', baseRev: rev },
+      { scope: 'palette', baseRev: rev },
+      { baseRev: rev },
+      { scope: 'model', groups: [], baseRev: -1 },
+    ]) {
+      assert.equal((await putJson(malformed)).ok, false)
+    }
+    assert.equal(await fsp.readFile(configFile, 'utf8'), beforeInvalidWrites)
+
+    const concurrent = await Promise.all([
+      putJson({ scope: 'palette', baseRev: rev, palette: savedOnDisk.palette }),
+      putJson({ scope: 'model', baseRev: rev, groups: savedOnDisk.groups }),
+    ])
+    assert.equal(concurrent.filter(result => result.ok).length, 1)
+    assert.equal(concurrent.find(result => !result.ok).error, 'revision conflict')
+    rev = concurrent.find(result => result.ok).config.rev
 
     // Verify empty palette strict check: rules referencing missing colors produce zero injection
     await runPut({ scope: 'palette', palette: [] })

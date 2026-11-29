@@ -363,10 +363,10 @@
       let injectedPrompt = ''
       let hostPaletteLoaded = false
       let hostRev = 0
-      let paletteRetryPending = false
-      let paletteRetryCount = 0
-      let paletteRetryTimer = 0
-      let modelConflictPending = false
+      let modelRev = 0
+      let hostPalette = null
+      let paletteRev = 0
+      let hostLifetime = null
 
       function loadBallPref() {
         try {
@@ -413,9 +413,10 @@
       function applyHostPayload(data, options = {}) {
         if (!data || !data.config) return
         const cfg = data.config
-        if (Number.isInteger(cfg.rev) && cfg.rev >= 0) hostRev = cfg.rev
-        if (options.updateModel !== false) modelConflictPending = false
+        if (Number.isSafeInteger(cfg.rev) && cfg.rev < hostRev) return
+        if (Number.isSafeInteger(cfg.rev) && cfg.rev >= 0) hostRev = cfg.rev
         if (options.updateModel !== false) {
+          if (Number.isSafeInteger(cfg.rev)) modelRev = cfg.rev
           userConfig = {
             enabled: cfg.enabled !== false,
             ignoreSubagents: cfg.ignoreSubagents !== false,
@@ -429,36 +430,24 @@
             })) : [],
           }
         }
-        if (options.updatePalette !== false) {
+        if (options.updatePalette !== false && !paletteWriting && !pendingPalette) {
           let paletteChanged = false
           if (typeof cfg.autoLightContrast === 'boolean' && cfg.autoLightContrast !== state.autoLightContrast) {
             state.autoLightContrast = cfg.autoLightContrast
             paletteChanged = true
           }
-          const paletteSaved = Array.isArray(cfg.palette) && cfg.palette.length > 0
-          if (cfg.paletteInitialized === true) hostPaletteLoaded = true
-          if (cfg.paletteInitialized === true && !paletteSaved) {
-            state.palette = {}
-            saveState()
-            paletteChanged = true
-          }
-          if (paletteSaved || cfg.paletteInitialized === true) {
+          hostPalette = paletteSnapshot(cfg)
+          if (Number.isSafeInteger(cfg.rev)) paletteRev = cfg.rev
+          if (cfg.paletteInitialized === true || (Array.isArray(cfg.palette) && cfg.palette.length > 0)) {
             const palette = createEmptyPalette()
-            for (const item of cfg.palette) {
-              if (!item || typeof item.name !== 'string' || typeof item.color !== 'string') continue
-              if (!isValidColorName(item.name) || !HEX_RE.test(item.color)) continue
-              palette[item.name] = {
-                color: item.color,
-                brightness: typeof item.brightness === 'number' && Number.isFinite(item.brightness)
-                  ? clamp(item.brightness, 0.5, 1.5)
-                  : 1,
-              }
+            for (const item of Array.isArray(cfg.palette) ? cfg.palette : []) {
+              if (!item || !isValidColorName(item.name)) continue
+              const entry = normalizeEntry(item, 1)
+              if (entry) palette[item.name] = entry
             }
-            if (Object.keys(palette).length > 0) {
-              state.palette = palette
-              hostPaletteLoaded = true
-              paletteChanged = true
-            }
+            state.palette = palette
+            paletteChanged = true
+            hostPaletteLoaded = true
           }
           if (paletteChanged) {
             saveState()
@@ -472,103 +461,151 @@
         }
       }
 
+      function paletteSnapshot(config) {
+        if (!config || !Array.isArray(config.palette)) return null
+        return JSON.stringify({
+          initialized: config.paletteInitialized === true,
+          autoLightContrast: config.autoLightContrast !== false,
+          palette: config.palette.map(({ name, color, brightness }) => [name, color, brightness]),
+        })
+      }
+
       async function fetchHostConfig() {
+        const lifetime = hostLifetime
+        if (!lifetime || lifetime.signal.aborted) return false
         try {
           const res = await fetch(HOST_CONFIG_URL, {
             cache: 'no-store',
             headers: HOST_HEADERS,
+            signal: lifetime.signal,
           })
           if (!res.ok) return false
-          applyHostPayload(await res.json())
+          const data = await res.json()
+          if (lifetime.signal.aborted) return false
+          applyHostPayload(data)
           return true
         } catch {
           return false
         }
       }
 
-      // 分片提交调色板与浅色自适应开关：绝不覆盖磁盘上的规则组
       let palettePushTimer = 0
-      function pushPaletteToHost(isRetry) {
-        if (!isRetry) paletteRetryCount = 0
-        return new Promise(resolve => {
-          const run = async () => {
-            palettePushTimer = 0
-            try {
-              const res = await fetch(HOST_CONFIG_URL, {
-                method: 'PUT',
-                headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
-                body: JSON.stringify({
-                  scope: 'palette',
-                  baseRev: hostRev,
-                  autoLightContrast: state.autoLightContrast !== false,
-                  palette: serializePaletteArray(),
-                }),
-              })
-              if (res.ok) {
-                const data = await res.json()
-                if (typeof data.prompt === 'string') injectedPrompt = data.prompt
-                if (data.config && Number.isInteger(data.config.rev)) hostRev = data.config.rev
-                hostPaletteLoaded = true
-                resolve(true)
-                return
-              }
-              if (res.status === 409) {
-                try {
-                  const conflict = await res.json()
-                  if (conflict && conflict.config && Number.isInteger(conflict.config.rev)) {
-                    hostRev = conflict.config.rev
-                    if (paletteRetryCount < 1) {
-                      paletteRetryCount++
-                      paletteRetryPending = true
-                      paletteRetryTimer = window.setTimeout(() => {
-                        paletteRetryPending = false
-                        paletteRetryTimer = 0
-                        pushPaletteToHost(true)
-                      }, 400)
-                    }
-                  }
-                } catch { /* 忽略 */ }
-                try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
-              }
-              resolve(false)
-            } catch {
-              resolve(false)
-            }
-          }
-          if (palettePushTimer) window.clearTimeout(palettePushTimer)
-          palettePushTimer = window.setTimeout(run, 300)
-        })
+      let pendingPalette = null
+      let paletteWriting = null
+
+      function emitConfigConflict() {
+        window.dispatchEvent(new Event('dsh-color-text:conflict'))
       }
 
-      // 分片提交模型规则组：用后端清洗后的 config 回刷前端，保证前后端严格一致
-      async function pushModelToHost(nextModel) {
-        if (modelConflictPending) {
-          try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
-          return null
+      function pushPaletteToHost() {
+        if (!hostLifetime || hostLifetime.signal.aborted) return
+        const base = pendingPalette || paletteWriting
+        pendingPalette = {
+          baseRev: base ? base.baseRev : paletteRev,
+          baseline: base ? base.baseline : hostPalette,
+          autoLightContrast: state.autoLightContrast !== false,
+          palette: serializePaletteArray(),
         }
+        schedulePalettePush()
+      }
+
+      function schedulePalettePush() {
+        if (!pendingPalette || paletteWriting || !hostLifetime || hostLifetime.signal.aborted) return
+        if (palettePushTimer) window.clearTimeout(palettePushTimer)
+        palettePushTimer = window.setTimeout(writePendingPalette, 300)
+      }
+
+      async function writePendingPalette() {
+        palettePushTimer = 0
+        const lifetime = hostLifetime
+        const job = pendingPalette
+        if (!job || !lifetime || lifetime.signal.aborted) return
+        pendingPalette = null
+        paletteWriting = job
+        let remoteConflict = null
+        try {
+          const send = baseRev => fetch(HOST_CONFIG_URL, {
+            method: 'PUT',
+            headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
+            body: JSON.stringify({
+              scope: 'palette', baseRev,
+              autoLightContrast: job.autoLightContrast, palette: job.palette,
+            }),
+            signal: lifetime.signal,
+          })
+          let res = await send(job.baseRev)
+          let data = await res.json()
+          if (lifetime.signal.aborted) return
+          if (res.status === 409 && job.baseline !== null &&
+              paletteSnapshot(data.config) === job.baseline &&
+              Number.isSafeInteger(data.config.rev)) {
+            res = await send(data.config.rev)
+            data = await res.json()
+          }
+          if (lifetime.signal.aborted) return
+          if (res.ok) {
+            hostPaletteLoaded = true
+            const updated = paletteSnapshot(data.config)
+            if (updated && Number.isSafeInteger(data.config.rev)) {
+              if (data.config.rev >= paletteRev) {
+                hostPalette = updated
+                paletteRev = data.config.rev
+              }
+              if (pendingPalette) {
+                pendingPalette.baseRev = data.config.rev
+                pendingPalette.baseline = updated
+              }
+            }
+            applyHostPayload(data, { updatePalette: false })
+          } else if (res.status === 409) {
+            remoteConflict = data
+            pendingPalette = null
+          } else {
+            window.dispatchEvent(new Event('dsh-color-text:save-error'))
+          }
+        } catch {
+          if (!lifetime.signal.aborted) window.dispatchEvent(new Event('dsh-color-text:save-error'))
+        } finally {
+          if (paletteWriting === job) paletteWriting = null
+          if (!lifetime.signal.aborted) {
+            if (remoteConflict) {
+              if (remoteConflict.config?.rev < hostRev) await fetchHostConfig()
+              else applyHostPayload(remoteConflict)
+              if (!lifetime.signal.aborted) emitConfigConflict()
+            }
+            schedulePalettePush()
+          }
+        }
+      }
+
+      async function pushModelToHost(nextModel, baseRev = modelRev) {
+        const lifetime = hostLifetime
+        if (!lifetime || lifetime.signal.aborted) return null
         try {
           const res = await fetch(HOST_CONFIG_URL, {
             method: 'PUT',
             headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
             body: JSON.stringify({
-              scope: 'model',
-              baseRev: hostRev,
+              scope: 'model', baseRev,
               enabled: nextModel.enabled !== false,
               ignoreSubagents: nextModel.ignoreSubagents !== false,
               promptLang: nextModel.promptLang === 'en' ? 'en' : 'zh',
               groups: nextModel.groups || [],
             }),
+            signal: lifetime.signal,
           })
-          if (!res.ok) {
-            if (res.status === 409) {
-              modelConflictPending = true
-              try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
-            }
-            return null
+          if (lifetime.signal.aborted) return null
+          if (res.status === 409) {
+            const data = await res.json()
+            if (lifetime.signal.aborted) return null
+            applyHostPayload(data, { updatePalette: false })
+            emitConfigConflict()
+            return { conflict: true }
           }
+          if (!res.ok) return null
           const data = await res.json()
-          if (data.config && Number.isInteger(data.config.rev)) hostRev = data.config.rev
-          applyHostPayload(data, { updatePalette: false, updateModel: true, emitModelEvent: true })
+          if (lifetime.signal.aborted) return null
+          applyHostPayload(data, { updatePalette: false })
           return data
         } catch {
           return null
@@ -581,12 +618,6 @@
         state.palette[key] = { color: entry.color, brightness: clamp(value, 0.5, 1.5) }
         saveState()
         refreshAllColors()
-        if (richEnabled() && richMode() === 'dom') {
-          revertRichClones(document)
-          structureCache = new WeakMap()
-          const roots = getContentRoots().concat(Array.from(richPreviewRoots))
-          for (const root of roots) scheduleRichBlocksDom(root)
-        }
         pushPaletteToHost()
         try { window.dispatchEvent(new Event('dsh-color-text:palette')) } catch { /* 忽略 */ }
       }
@@ -908,7 +939,7 @@
       function shouldSkipElement(el) {
         if (!el) return true
         if (el.isContentEditable) return true
-        return Boolean(el.closest(SKIP_SELECTOR))
+        return Boolean(el.closest(SKIP_SELECTOR + ',[data-dsh-rich-clone]'))
       }
 
       function getContentRoots() {
@@ -1064,127 +1095,86 @@
       }
 
 
-      const structureClones = new WeakMap()
-      let structureCache = new WeakMap()
-      const structureOriginals = new Set()
-      const structureOriginalAttrs = new WeakMap()
-
-      function restoreStructureOriginal(original) {
-        if (!original) return
-        const saved = structureOriginalAttrs.get(original)
-        if (saved) {
-          if (saved.display) original.style.setProperty('display', saved.display, saved.priority || '')
-          else original.style.removeProperty('display')
-          if (saved.hasAria) original.setAttribute('aria-hidden', saved.aria)
-          else original.removeAttribute('aria-hidden')
-        } else {
-          original.style.removeProperty('display')
-          original.removeAttribute('aria-hidden')
-        }
-        original.removeAttribute('data-dsh-rich-hidden')
-        delete original.dataset.dshRichPrevDisplay
-        delete original.dataset.dshRichPrevAriaHidden
-        structureOriginals.delete(original)
-      }
+      const structureCache = new Map()
 
       function releaseBlockClone(block) {
-        const cached = structureCache.get(block)
-        if (!cached && !structureOriginalAttrs.has(block)) return
-        if (cached && cached.clone.parentNode) cached.clone.parentNode.removeChild(cached.clone)
+        const record = structureCache.get(block)
+        if (!record) return
         structureCache.delete(block)
-        restoreStructureOriginal(block)
-        structureOriginalAttrs.delete(block)
+        if (record.clone.parentNode) record.clone.parentNode.removeChild(record.clone)
+        if (block.style.getPropertyValue('display') === 'none' &&
+            block.style.getPropertyPriority('display') === 'important') {
+          if (record.display) block.style.setProperty('display', record.display, record.priority)
+          else block.style.removeProperty('display')
+          if (!record.hadStyle && !block.getAttribute('style')) block.removeAttribute('style')
+        }
+        block.removeAttribute('data-dsh-rich-hidden')
       }
 
-      function revertRichClones(root) {
-        const scope = root && root.querySelectorAll ? root : document
-        scope.querySelectorAll('[data-dsh-rich-hidden="1"]').forEach(original => {
-          restoreStructureOriginal(original)
-          structureCache.delete(original)
-        })
-        scope.querySelectorAll('[data-dsh-rich-clone="1"]').forEach(clone => {
-          structureClones.delete(clone)
-          if (clone.parentNode) clone.parentNode.removeChild(clone)
-        })
+      function revertRichClones(root = document) {
+        for (const [block, record] of structureCache) {
+          if (root === document || root.contains(block) || root.contains(record.clone)) releaseBlockClone(block)
+        }
+      }
+
+      function richBlockRoot(block) {
+        return block.closest('[data-slot="conversation.chat.flow"],[data-dsh-ct-preview-root="1"]')
+      }
+
+      function isRichLeaf(block) {
+        return !block.querySelector(RICH_BLOCKS + ',div,ul,ol,table')
+      }
+
+      function isStructureVisible(block) {
+        if (window.getComputedStyle(block).visibility !== 'visible') return false
+        for (let el = block; el; el = el.parentElement) {
+          const style = window.getComputedStyle(el)
+          if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true' ||
+              style.display === 'none' || style.contentVisibility === 'hidden' || style.opacity === '0') return false
+        }
+        return true
       }
 
       function processRichBlockDom(block) {
-        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
-        if (!block || !block.isConnected) return
-        if (block.hasAttribute && block.hasAttribute('data-dsh-rich-clone')) return
-        if (block.getAttribute('aria-hidden') === 'true' && !structureOriginalAttrs.has(block)) return
-        if (block.style && block.style.display === 'none' && !structureOriginalAttrs.has(block)) return
-        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) { releaseBlockClone(block); return }
-        if (block.querySelector && block.querySelector('button,input,textarea,select')) { releaseBlockClone(block); return }
-        if (!block.textContent.includes('[[')) { releaseBlockClone(block); return }
-        // 仅在流式结束后处理：宿主仍在流式时文本会频繁变化，先跳过
-        if (block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) { releaseBlockClone(block); return }
-        const cached = structureCache.get(block)
-        if (cached && cached.signature === block.innerHTML && cached.clone.isConnected) return
-        if (cached && cached.clone.parentNode) {
-          structureClones.delete(cached.clone)
-          cached.clone.parentNode.removeChild(cached.clone)
-        }
-        if (!block.parentNode) return
-        if (!structureOriginalAttrs.has(block)) {
-          structureOriginalAttrs.set(block, {
-            display: block.style.getPropertyValue('display'),
-            priority: block.style.getPropertyPriority('display'),
-            hasAria: block.hasAttribute('aria-hidden'),
-            aria: block.getAttribute('aria-hidden'),
-          })
-        }
-        const next = block.cloneNode(true)
-        next.removeAttribute('id')
-        next.removeAttribute('data-dsh-rich-hidden')
-        const savedBefore = structureOriginalAttrs.get(block)
-        if (savedBefore) {
-          if (savedBefore.display) next.style.setProperty('display', savedBefore.display, savedBefore.priority || '')
-          else next.style.removeProperty('display')
-          if (savedBefore.hasAria) next.setAttribute('aria-hidden', savedBefore.aria)
-          else next.removeAttribute('aria-hidden')
-        } else {
-          next.removeAttribute('aria-hidden')
-        }
-        delete next.dataset.dshRichPrevDisplay
-        delete next.dataset.dshRichPrevAriaHidden
-        next.setAttribute('data-dsh-rich-clone', '1')
-        next.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'))
-        next.style.visibility = 'hidden'
-        block.parentNode.insertBefore(next, block.nextSibling)
-        try {
-          processRichBlockCore(next)
-        } catch (error) {
-          console.warn('[dsh-color-text] 结构模式克隆处理失败', error)
-          if (next.parentNode) next.parentNode.removeChild(next)
+        const root = block && block.isConnected && richBlockRoot(block)
+        const record = structureCache.get(block)
+        if (!richEnabled() || richMode() !== 'dom' || !root ||
+            block.closest(SKIP_SELECTOR + ',[data-dsh-rich-clone],pre,code') ||
+            !isRichLeaf(block) || block.hasAttribute('id') ||
+            block.querySelector('button,input,textarea,select,[role="button"],[contenteditable],[id]') ||
+            !block.textContent.includes('[[') ||
+            block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) {
+          releaseBlockClone(block)
           return
         }
-        if (!next.querySelector('span[data-dsh-rich="1"]')) {
-          if (next.parentNode) next.parentNode.removeChild(next)
-          restoreStructureOriginal(block)
-          return
-        }
-        next.style.removeProperty('visibility')
-        structureClones.set(next, block)
-        structureCache.set(block, { signature: block.innerHTML, clone: next })
-        structureOriginals.add(block)
-        block.setAttribute('data-dsh-rich-hidden', '1')
-        block.setAttribute('aria-hidden', 'true')
-        block.style.setProperty('display', 'none', 'important')
-      }
+        if (record && record.root === root && record.parent === block.parentNode &&
+            record.clone === block.nextSibling && record.signature === block.innerHTML) return
+        releaseBlockClone(block)
+        if (!isStructureVisible(block)) return
 
-      function revertRichMarkersDom(root) {
-        if (!root || !root.querySelectorAll) return
-        const spans = Array.from(root.querySelectorAll('span[data-dsh-rich="1"]'))
-        for (const span of spans) {
-          if (!span.parentNode) continue
-          const key = span.getAttribute('data-dsh-color-key') || ''
-          const frag = document.createDocumentFragment()
-          frag.appendChild(document.createTextNode('[[' + key + ':'))
-          while (span.firstChild) frag.appendChild(span.firstChild)
-          frag.appendChild(document.createTextNode(']]'))
-          span.parentNode.replaceChild(frag, span)
+        const parent = block.parentNode
+        const clone = block.cloneNode(true)
+        clone.setAttribute('data-dsh-rich-clone', '1')
+        const visibility = clone.style.getPropertyValue('visibility')
+        const visibilityPriority = clone.style.getPropertyPriority('visibility')
+        clone.style.setProperty('visibility', 'hidden', 'important')
+        parent.insertBefore(clone, block.nextSibling)
+        processRichBlockCore(clone)
+        if (!clone.querySelector('span[data-dsh-rich="1"]')) {
+          parent.removeChild(clone)
+          return
         }
+        if (visibility) clone.style.setProperty('visibility', visibility, visibilityPriority)
+        else clone.style.removeProperty('visibility')
+        structureCache.set(block, {
+          root, parent, clone, signature: block.innerHTML,
+          display: block.style.getPropertyValue('display'),
+          priority: block.style.getPropertyPriority('display'),
+          hadStyle: block.hasAttribute('style'),
+        })
+        block.setAttribute('data-dsh-rich-hidden', '1')
+        block.style.setProperty('display', 'none', 'important')
+        structureCache.get(block).managedStyle = block.getAttribute('style')
       }
 
       const richDomTimers = new WeakMap()
@@ -1196,7 +1186,7 @@
         root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
         for (const block of blocks) {
           if (!block.isConnected) continue
-          if (block.querySelector && block.querySelector('p,div,ul,ol,table,blockquote')) { releaseBlockClone(block); continue }
+          if (!isRichLeaf(block) || block.closest('[data-dsh-rich-clone]')) { releaseBlockClone(block); continue }
           if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
           if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
           const old = richDomTimers.get(block)
@@ -1214,7 +1204,7 @@
 
       const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
       const externallyCleared = new WeakSet()
-      const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, sheet: null, previewRoot: null, dirty: true }
+      const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, sheet: null, dirty: true }
       const richPreviewRoots = new Set()
       const richTimers = new Set()
       const HIGHLIGHT_STYLE_ID = 'dsh-ct-highlight-styles'
@@ -1329,8 +1319,10 @@
         }
         for (const root of roots) {
           if (!root || !root.querySelectorAll) continue
-          if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
-          root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
+          if (root.matches && root.matches(RICH_BLOCKS) && isRichLeaf(root)) blocks.push(root)
+          root.querySelectorAll(RICH_BLOCKS).forEach(block => {
+            if (isRichLeaf(block)) blocks.push(block)
+          })
         }
         return blocks
       }
@@ -1401,11 +1393,9 @@
           const textNodesForBlock = richTextNodes(block)
           const text = textNodesForBlock.map(n => n.nodeValue).join('')
           const cachedState = richState.cache.get(block)
-          const childCount = block.childNodes.length
-          const signature = block.innerHTML
           if (!text.includes('[[')) {
-            if (!cachedState || cachedState.text !== text || cachedState.childCount !== childCount) {
-              richState.cache.set(block, { text, signature, textNodes: textNodesForBlock, entries: [] })
+            if (!cachedState || cachedState.text !== text) {
+              richState.cache.set(block, { text, textNodes: textNodesForBlock, entries: [] })
               changed = true
             }
             continue
@@ -1420,7 +1410,6 @@
           let m
           while ((m = MARK.exec(text)) !== null) {
             const key = m[1]
-            if (!effectiveColor(key)) continue
             const start = m.index + key.length + 3
             const end = m.index + m[0].length - 2
             const range = richRange(block, start, end, textNodesForBlock)
@@ -1429,7 +1418,7 @@
             const closeRange = richRange(block, end, m.index + m[0].length)
             entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean), start, end })
           }
-          richState.cache.set(block, { text, signature, textNodes: textNodesForBlock, entries })
+          richState.cache.set(block, { text, textNodes: textNodesForBlock, entries })
           for (const entry of entries) pushEntry(block, entry)
           changed = true
         }
@@ -1481,7 +1470,6 @@
         richState.cache = new WeakMap()
         if (richState.styleEl && richState.styleEl.parentNode) richState.styleEl.parentNode.removeChild(richState.styleEl)
         richState.styleEl = null
-        richState.previewRoot = null
       }
 
       function linkEmphasisEnabled() {
@@ -1509,13 +1497,9 @@
         if (!document.body) return
         try {
           syncActiveRecords()
-          for (const original of Array.from(structureOriginals)) {
-            if (!original.isConnected) {
-              const cached = structureCache.get(original)
-              if (cached && cached.clone.parentNode) cached.clone.parentNode.removeChild(cached.clone)
-              structureCache.delete(original)
-              structureOriginals.delete(original)
-            }
+          for (const [original, record] of structureCache) {
+            if (!original.isConnected || richBlockRoot(original) !== record.root ||
+                original.parentNode !== record.parent || original.nextSibling !== record.clone) releaseBlockClone(original)
           }
           for (const root of getContentRoots()) walk(root)
           if (richEnabled() && richMode() === 'dom') {
@@ -1549,6 +1533,13 @@
             applyTextRecord(rec.textNode, currentRaw)
           }
           for (const root of getContentRoots()) walk(root)
+          if (richEnabled() && richMode() === 'dom') {
+            revertRichClones(document)
+            const roots = getContentRoots().concat(Array.from(richPreviewRoots))
+            for (const root of roots) scheduleRichBlocksDom(root)
+          } else if (richEnabled()) {
+            scheduleRichRebuild(0)
+          }
         } catch (error) {
           console.warn('[dsh-color-text] refresh failed', error)
         } finally {
@@ -2037,6 +2028,9 @@
         const panelTokenRef = React.useRef(null)
         if (!panelTokenRef.current) panelTokenRef.current = Symbol('dsh-ct-panel-owner')
         const dirtyRef = React.useRef(dirty)
+        const draftBaseRev = React.useRef(modelRev)
+        const draftEdit = React.useRef(0)
+        const savingModel = React.useRef(false)
         dirtyRef.current = dirty
 
         const surf = surfaceTokens(dark)
@@ -2054,6 +2048,7 @@
           const syncModel = () => {
             setPromptText(injectedPrompt)
             if (dirtyRef.current) return
+            draftBaseRev.current = modelRev
             setModelCfg(cloneModelConfigFromGlobal())
           }
           const syncPalette = () => {
@@ -2075,13 +2070,16 @@
             setExpLink(exp.linkEmphasis === true)
             setExpMode(exp.richMode === 'dom' ? 'dom' : 'highlight')
           }
-          const onConflict = () => notify(tr('配置已在别处修改，请重新打开设置确认后再保存', 'Configuration changed elsewhere; reopen settings and review before saving'), true)
+          const onConflict = () => notify(tr('配置已在别处修改，本次更改未保存。请核对最新配置后重试。', 'Configuration changed elsewhere. Review the latest configuration before retrying.'), true)
+          const onSaveError = () => notify(tr('调色板未同步到 Host', 'Palette changes could not be saved to the host'), true)
+          window.addEventListener('dsh-color-text:save-error', onSaveError)
           window.addEventListener('dsh-color-text:experimental', syncExperimental)
           window.addEventListener('dsh-color-text:conflict', onConflict)
           window.addEventListener('dsh-color-text:theme', syncTheme)
           return () => {
             window.removeEventListener('dsh-color-text:experimental', syncExperimental)
             window.removeEventListener('dsh-color-text:conflict', onConflict)
+            window.removeEventListener('dsh-color-text:save-error', onSaveError)
             window.removeEventListener('dsh-color-text:config', syncModel)
             window.removeEventListener('dsh-color-text:palette', syncPalette)
             window.removeEventListener('dsh-color-text:ball', syncBall)
@@ -2127,12 +2125,19 @@
         }, [colorMenu])
 
         const patchModel = next => {
+          draftEdit.current++
           setModelCfg(next)
           dirtyRef.current = true
           setDirty(true)
         }
 
         const saveModel = () => {
+          if (savingModel.current) return
+          if (draftBaseRev.current !== modelRev) {
+            notify(tr('规则组已在别处修改。草稿已保留，可取消编辑后载入最新配置。', 'Rule groups changed elsewhere. The draft was kept; discard it to load the latest configuration.'), true)
+            return
+          }
+          const edit = draftEdit.current
           const groups = (modelCfg.groups || []).slice(0, MAX_GROUPS).map(g => ({
             id: g.id,
             name: (g.name || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 40) || '规则组',
@@ -2143,27 +2148,36 @@
             })),
             customPrompt: (g.customPrompt || '').slice(0, 2000),
           }))
-          dirtyRef.current = false
-          setDirty(false)
+          savingModel.current = true
           pushModelToHost({
             enabled: modelCfg.enabled !== false,
             ignoreSubagents: modelCfg.ignoreSubagents !== false,
             promptLang: modelCfg.promptLang === 'en' ? 'en' : 'zh',
             groups,
-          }).then(data => {
+          }, draftBaseRev.current).then(data => {
             if (data && data.ok) {
-              setModelCfg(cloneModelConfigFromGlobal())
+              if (draftEdit.current === edit) {
+                dirtyRef.current = false
+                setDirty(false)
+                draftBaseRev.current = modelRev
+                setModelCfg(cloneModelConfigFromGlobal())
+              } else if (Number.isSafeInteger(data.config?.rev)) {
+                draftBaseRev.current = data.config.rev
+              }
               if (typeof data.prompt === 'string') setPromptText(data.prompt)
               notify(tr('✓ 已保存规则组', '✓ Rule groups saved'))
+            } else if (data && data.conflict) {
+              notify(tr('规则组已在别处修改。草稿已保留，可取消编辑后载入最新配置。', 'Rule groups changed elsewhere. The draft was kept; discard it to load the latest configuration.'), true)
             } else {
-              dirtyRef.current = true
-              setDirty(true)
               notify(tr('✗ 未能写入 Host 配置（路由不可用）', '✗ Failed to save host config'), true)
             }
-          })
+          }).finally(() => { savingModel.current = false })
         }
 
         const cancelModel = () => {
+          if (savingModel.current) return
+          draftEdit.current++
+          draftBaseRev.current = modelRev
           dirtyRef.current = false
           setDirty(false)
           setModelCfg(cloneModelConfigFromGlobal())
@@ -2197,7 +2211,6 @@
 
         React.useEffect(() => {
           const el = expPreviewRef.current
-          richState.previewRoot = el
           if (el) {
             richPreviewRoots.add(el)
             el.setAttribute('data-dsh-ct-preview-root', '1')
@@ -3256,15 +3269,7 @@
                   if (!next) {
                     clearRichHighlights()
                     richState.cache = new WeakMap()
-                    for (const root of getContentRoots()) {
-                      revertRichMarkersDom(root)
-                      revertLinkEmphasisDom(root)
-                    }
                     revertRichClones(document)
-                    for (const preview of richPreviewRoots) {
-                      revertRichMarkersDom(preview)
-                      revertLinkEmphasisDom(preview)
-                    }
                   } else if ((loadExperimental().richMode || 'dom') === 'dom') {
                     for (const root of getContentRoots()) scheduleRichBlocksDom(root)
                   } else {
@@ -3282,7 +3287,7 @@
             h('div', { style: { display: 'grid', gap: '4px', marginLeft: '40px', fontSize: '12px', opacity: expRich ? 1 : 0.5 } },
               [
                 ['highlight', tr('高亮模式', 'Highlight mode'), tr('使用 CSS Highlight API 上色，不移动消息节点；标记括号会以透明方式隐藏，但前后会留出少量空白。较安全。', 'Uses CSS Highlight API. Delimiters are made transparent, leaving a small gap. Safer.')],
-                ['dom', tr('结构模式（默认）', 'Structure mode (default)'), tr('直接包裹消息节点，括号被真正删除、排版最干净；但会移动 React 管理的节点，流式输出时可能出错。', 'Wraps DOM nodes so delimiters are truly removed. May break React streaming.')],
+                ['dom', tr('结构模式（默认）', 'Structure mode (default)'), tr('在流式结束后为可见段落创建副本并移除分隔符。含交互控件或元素 ID 的段落保留原文。', 'Uses a copy of eligible visible blocks after streaming and removes the delimiters. Blocks with interactive controls or element IDs stay literal.')],
               ].map(([value, label, hint]) => h('label', {
                 key: value,
                 title: hint,
@@ -3306,11 +3311,6 @@
                       if (el) el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote').forEach(b => processRichBlockDom(b))
                     } else {
                       revertRichClones(document)
-                      for (const root of getContentRoots()) {
-                        revertRichMarkersDom(root)
-                        revertLinkEmphasisDom(root)
-                      }
-                      if (el) revertRichMarkersDom(el)
                       richState.cache = new WeakMap()
                       scheduleRichRebuild(0)
                     }
@@ -3629,6 +3629,8 @@
         const activeEntry = activeKey ? state.palette[activeKey] : null
 
         const toggleSessionGroupQuick = async group => {
+          const lifetime = hostLifetime
+          if (!lifetime || lifetime.signal.aborted) return
           const sessionId = detectActiveSessionId() || activeSessionId
           if (!sessionId) {
             try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
@@ -3640,11 +3642,13 @@
             const res = await fetch(HOST_CONFIG_URL, {
               method: 'PUT',
               headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
-              body: JSON.stringify({ scope: 'group-targets', groupId: group.id, targets, baseRev: hostRev }),
+              body: JSON.stringify({ scope: 'group-targets', groupId: group.id, targets, baseRev: modelRev }),
+              signal: lifetime.signal,
             })
+            if (lifetime.signal.aborted) return
             if (res.ok) {
               const data = await res.json()
-              if (data.config && Number.isInteger(data.config.rev)) hostRev = data.config.rev
+              if (lifetime.signal.aborted) return
               applyHostPayload(data, { updatePalette: false, updateModel: true, emitModelEvent: true })
               return
             }
@@ -3856,6 +3860,13 @@
       }
 
       function apply(ctx) {
+        const lifetime = new AbortController()
+        hostLifetime = lifetime
+        hostRev = 0
+        modelRev = 0
+        hostPalette = null
+        paletteRev = 0
+        hostPaletteLoaded = false
         if (ctx && typeof ctx.locale === 'string') hostLocaleHint = ctx.locale
         let domReadyListener = null
         let mediaCleanup = null
@@ -3864,6 +3875,17 @@
           if (!document.body || observer) return
           observer = new MutationObserver((records) => {
             const roots = getContentRoots()
+            for (const rec of records) {
+              if (rec.type !== 'attributes' || rec.target.closest('[data-dsh-rich-clone]')) continue
+              const target = rec.target
+              if (!roots.some(root => root.contains(target) || target.contains(root)) &&
+                  !Array.from(richPreviewRoots).some(root => root.contains(target) || target.contains(root))) continue
+              if (rec.attributeName === 'style' &&
+                  structureCache.get(target)?.managedStyle === target.getAttribute('style')) continue
+              for (const block of structureCache.keys()) {
+                if (target.contains(block)) releaseBlockClone(block)
+              }
+            }
             for (const rec of records) {
               if (rec.type === 'childList' && rec.target) {
                 const host = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
@@ -3876,10 +3898,11 @@
                 }
               }
             }
-            let relevant = false
+            let relevant = structureCache.size > 0 && records.some(rec => rec.removedNodes && rec.removedNodes.length)
             for (const rec of records) {
               const t = rec.target
               const el = t && t.nodeType === 1 ? t : (t ? t.parentElement : null)
+              if (rec.type === 'attributes' && el && roots.some(root => el.contains(root))) { relevant = true; break }
               if (el && el.closest && (el.closest('[data-dsh-ct-panel]') || el.closest('[data-dsh-ct-ball]') || el.closest('[data-dsh-ct-ballpanel]'))) {
                 continue
               }
@@ -3913,7 +3936,7 @@
             }
             if (relevant) schedule()
           })
-          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'aria-busy'] })
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style'] })
 
           // 监听宿主深/浅色主题切换，实时重算对话文字对比度与 UI 表面色
           let lastDark = isDarkTheme()
@@ -3922,16 +3945,6 @@
             if (nowDark !== lastDark) {
               lastDark = nowDark
               refreshAllColors()
-              if (richEnabled()) {
-                richState.dirty = true
-                if (richMode() === 'dom') {
-                  revertRichClones(document)
-                  const roots = getContentRoots().concat(Array.from(richPreviewRoots))
-                  for (const root of roots) scheduleRichBlocksDom(root)
-                } else {
-                  scheduleRichRebuild(0)
-                }
-              }
             }
             try { window.dispatchEvent(new Event('dsh-color-text:theme')) } catch { /* 忽略 */ }
           }
@@ -3970,7 +3983,7 @@
 
         // 若 Host 侧尚无调色板，仅做 palette 分片同步，绝不触碰 Host 已有规则组
         fetchHostConfig().then(ok => {
-          if (ok && !hostPaletteLoaded && Object.keys(state.palette).length > 0) {
+          if (ok && !lifetime.signal.aborted && !hostPaletteLoaded && !pendingPalette && !paletteWriting && Object.keys(state.palette).length > 0) {
             pushPaletteToHost()
           }
         })
@@ -3997,6 +4010,12 @@
         }
 
         return () => {
+          lifetime.abort()
+          if (hostLifetime === lifetime) {
+            hostLifetime = null
+            pendingPalette = null
+            paletteWriting = null
+          }
           if (domReadyListener) {
             document.removeEventListener('DOMContentLoaded', domReadyListener)
             domReadyListener = null

@@ -158,7 +158,7 @@ function sanitize(input) {
     autoLightContrast: src.autoLightContrast !== false,
     promptLang: sanitizePromptLang(src.promptLang),
     paletteInitialized: src.paletteInitialized === true,
-    rev: Number.isInteger(src.rev) && src.rev >= 0 ? src.rev : 0,
+    rev: Number.isSafeInteger(src.rev) && src.rev >= 0 ? src.rev : 0,
     palette: sanitizePalette(src.palette),
     groups: sanitizeGroups(src),
   }
@@ -168,6 +168,7 @@ function applyPatch(prev, body) {
   const src = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
   const meta = { paletteInitialized: prev.paletteInitialized === true, rev: (prev.rev || 0) + 1 }
   if (src.scope === 'palette') {
+    if (!Array.isArray(src.palette)) throw new Error('palette patch requires a palette array')
     return Object.assign({
       paletteInitialized: true,
       enabled: prev.enabled,
@@ -179,6 +180,7 @@ function applyPatch(prev, body) {
     }, meta, { paletteInitialized: true })
   }
   if (src.scope === 'model') {
+    if (!Array.isArray(src.groups)) throw new Error('model patch requires a groups array')
     return Object.assign({
       enabled: typeof src.enabled === 'boolean' ? src.enabled : prev.enabled,
       ignoreSubagents: typeof src.ignoreSubagents === 'boolean' ? src.ignoreSubagents : prev.ignoreSubagents,
@@ -811,12 +813,13 @@ export function apply(ctx) {
         if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) return jsonResponse(413, { ok: false, error: 'body too large' })
         let parsedBody
         try { parsedBody = JSON.parse(raw) } catch { return jsonResponse(400, { ok: false, error: 'invalid JSON body' }) }
-        if (parsedBody && !Number.isInteger(parsedBody.baseRev)) {
+        if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody) ||
+            !Number.isSafeInteger(parsedBody.baseRev) || parsedBody.baseRev < 0) {
           return jsonResponse(400, { ok: false, error: 'baseRev (integer) is required' })
         }
         let conflict = false
         const writeTask = configWriteChain.then(async () => {
-          if (Number.isInteger(parsedBody.baseRev) && parsedBody.baseRev !== (current.rev || 0)) {
+          if (parsedBody.baseRev !== current.rev) {
             conflict = true
             return current
           }
