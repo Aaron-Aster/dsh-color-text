@@ -788,7 +788,8 @@ export function apply(ctx) {
     try {
       await readyPromise
       if (method === 'GET') {
-        const url = new URL(request.url)
+        let url
+        try { url = new URL(request.url, 'http://127.0.0.1') } catch { url = new URL('http://127.0.0.1/api/dsh-color-text/config.json') }
         const gid = url.searchParams.get('group') || ''
         const group = gid ? (current.groups.find(g => g.id === gid) || null) : null
         const prompt = group ? buildGroupText(current, [group]) : buildGroupText(current, pickGroups(current, null))
@@ -827,7 +828,9 @@ export function apply(ctx) {
 
   registerFetchRoute(ROUTE_SESSIONS, ['GET'], async request => {
     try {
-      const includeAll = new URL(request.url).searchParams.get('all') === '1'
+      let url
+      try { url = new URL(request.url, 'http://127.0.0.1') } catch { url = new URL('http://127.0.0.1/api/dsh-color-text/sessions.json') }
+      const includeAll = url.searchParams.get('all') === '1'
       const sessions = await listSessions(ctx, { includeAll })
       return jsonResponse(200, { ok: true, sessions })
     } catch (error) {

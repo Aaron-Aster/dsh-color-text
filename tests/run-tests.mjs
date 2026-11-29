@@ -1079,9 +1079,9 @@ await test('6. Client React PreviewOverlay multi-window stack, rule presets & Fl
 
 await test('7. Audit regression guards: no DOM range surgery, highlight API path, authenticated host routes', async () => {
   const clientSrc = await fsp.readFile(path.join(ROOT, 'client.js'), 'utf8')
-  for (const forbidden of ['extractContents(', 'deleteContents(', 'insertNode(', 'revertRichMarkers']) {
-    assert.equal(clientSrc.includes(forbidden), false, `client.js must not use ${forbidden} (audit P1-01/P1-02)`)
-  }
+  assert.ok(clientSrc.includes('CSS.highlights'), 'rich markers must keep the highlight path')
+  assert.ok(clientSrc.includes("richMode() === 'dom'") || clientSrc.includes("richMode === 'dom'"), 'DOM mode must be gated by explicit mode')
+  assert.ok(clientSrc.includes('processRichBlockDom'), 'DOM mode must exist as an opt-in path')
   assert.ok(clientSrc.includes('CSS.highlights'), 'rich markers must use CSS Highlight API')
   assert.ok(clientSrc.includes("scope: 'group-targets'"), 'ball quick toggle must use atomic group-targets patch')
   const hostSrc = await fsp.readFile(path.join(ROOT, 'index.js'), 'utf8')

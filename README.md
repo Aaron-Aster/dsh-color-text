@@ -37,3 +37,6 @@ MIT
 
 
 > 实验功能「兼容 Markdown/LaTeX」使用 CSS Highlight API 上色，不改写消息 DOM；跨格式标记不支持柔光。
+
+
+实验功能提供两种渲染模式：默认「高亮模式」用 CSS Highlight API 上色、不修改 DOM；「结构模式」直接包裹节点，排版更干净但会移动 React 管理的节点。

@@ -32,10 +32,11 @@
             return {
               richMarkers: data && data.richMarkers === true,
               linkEmphasis: data && data.linkEmphasis === true,
+              richMode: data && data.richMode === 'dom' ? 'dom' : 'highlight',
             }
           }
         } catch { /* 忽略 */ }
-        return { richMarkers: false, linkEmphasis: false }
+        return { richMarkers: false, linkEmphasis: false, richMode: 'highlight' }
       }
 
       function saveExperimental(patch) {
@@ -884,10 +885,189 @@
         return []
       }
 
+      // ---- DOM 结构模式（可选）：会移动 React 节点，默认关闭 ----
+      const RICH_MARK = /\[\[([#a-zA-Z0-9_\-\u4e00-\u9fa5]{1,16}):((?:(?!\[\[|\]\])[^\n]){1,400}?)\]\]/g
+
+      function collectTextNodesDom(block) {
+        const nodes = []
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            const p = node.parentElement
+            if (!p) return NodeFilter.FILTER_REJECT
+            if (p.closest('[data-dsh-color]')) return NodeFilter.FILTER_REJECT
+            if (p.closest('pre,code,script,style,textarea,kbd,samp,svg,math')) return NodeFilter.FILTER_REJECT
+            return NodeFilter.FILTER_ACCEPT
+          },
+        })
+        while (walker.nextNode()) nodes.push(walker.currentNode)
+        return nodes
+      }
+
+      function pointAtDom(nodes, offset) {
+        let acc = 0
+        for (const node of nodes) {
+          const len = node.nodeValue.length
+          if (offset <= acc + len) return { node, offset: offset - acc }
+          acc += len
+        }
+        const last = nodes[nodes.length - 1]
+        return last ? { node: last, offset: last.nodeValue.length } : null
+      }
+
+      function makeRangeDom(block, start, end) {
+        const nodes = collectTextNodes(block)
+        const a = pointAt(nodes, start)
+        const b = pointAt(nodes, end)
+        if (!a || !b) return null
+        const range = document.createRange()
+        range.setStart(a.node, a.offset)
+        range.setEnd(b.node, b.offset)
+        return range
+      }
+
+      function processRichBlockDom(block) {
+        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'highlight') !== 'dom') return
+        if (!block || !block.isConnected) return
+        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
+        try {
+          for (let guard = 0; guard < 40; guard++) {
+            if (!block.isConnected) return
+            const nodes = collectTextNodes(block)
+            const full = nodes.map(n => n.nodeValue).join('')
+            if (!full.includes('[[')) return
+            RICH_MARK.lastIndex = 0
+            const m = RICH_MARK.exec(full)
+            if (!m) return
+            const key = m[1]
+            const color = effectiveColor(key)
+            if (!color) {
+              // 未知颜色：跳过该处，避免死循环
+              const skip = block.textContent.indexOf(m[0])
+              if (skip < 0) return
+              const node = collectTextNodes(block)
+              const tmp = pointAt(node, skip)
+              if (!tmp) return
+              // 用零宽标记临时替换不可行，直接返回避免卡死
+              return
+            }
+            const start = m.index
+            const innerStart = start + key.length + 3
+            const end = start + m[0].length
+            const closeRange = makeRange(block, end - 2, end)
+            if (closeRange) closeRange.deleteContents()
+            const openRange = makeRange(block, start, innerStart)
+            if (openRange) openRange.deleteContents()
+            // 删除分隔符后文本已前移：内部区间从 start（而非 innerStart）开始
+            const openLen = innerStart - start
+            const inner = makeRange(block, start, end - 2 - openLen)
+            if (!inner) return
+            const frag = inner.extractContents()
+            const span = document.createElement('span')
+            span.setAttribute('data-dsh-color', color)
+            span.setAttribute('data-dsh-color-key', key)
+            span.setAttribute('data-dsh-rich', '1')
+            span.style.color = color
+            const glow = glowFor(entryBrightness(key), color)
+            if (glow) span.style.textShadow = glow
+            span.appendChild(frag)
+            span.querySelectorAll('a, a *').forEach(el => {
+              try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
+            })
+            if (linkEmphasisEnabled()) applyLinkEmphasisDom(span)
+            inner.insertNode(span)
+          }
+        } catch (error) {
+          console.warn('[dsh-color-text] rich marker processing failed', error)
+        }
+      }
+
+
+      function emphasizeLinkDom(a, baseColor, dark) {
+        try {
+          const mixed = 'color-mix(in srgb, ' + baseColor + ' 70%, ' + (dark ? '#ffffff' : '#000000') + ')'
+          a.style.setProperty('color', mixed, 'important')
+          a.style.setProperty('text-decoration', 'underline', 'important')
+          a.style.setProperty('text-decoration-thickness', '2px', 'important')
+          a.style.setProperty('text-underline-offset', '3px', 'important')
+        } catch { /* 忽略 */ }
+      }
+
+      function applyLinkEmphasisDom(span) {
+        if (!span) return
+        const base = span.style.color
+        if (!base) return
+        const dark = isDarkTheme()
+        span.querySelectorAll('a').forEach(a => emphasizeLink(a, base, dark))
+        span.querySelectorAll('a *').forEach(el => {
+          try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
+        })
+      }
+
+      function applyLinkEmphasisDomRoot(root) {
+        if (!root || !root.querySelectorAll) return
+        root.querySelectorAll('span[data-dsh-rich="1"]').forEach(span => {
+          applyLinkEmphasisDom(span)
+        })
+      }
+
+      function revertLinkEmphasisDom(root) {
+        if (!root || !root.querySelectorAll) return
+        root.querySelectorAll('span[data-dsh-rich="1"] a').forEach(a => {
+          try {
+            a.style.setProperty('color', 'inherit', 'important')
+            a.style.removeProperty('text-decoration-thickness')
+            a.style.removeProperty('text-underline-offset')
+            a.style.removeProperty('text-decoration')
+          } catch { /* 忽略 */ }
+        })
+        root.querySelectorAll('span[data-dsh-rich="1"] a *').forEach(el => {
+          try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
+        })
+      }
+
+      function revertRichMarkersDom(root) {
+        if (!root || !root.querySelectorAll) return
+        const spans = Array.from(root.querySelectorAll('span[data-dsh-rich="1"]'))
+        for (const span of spans) {
+          if (!span.parentNode) continue
+          const key = span.getAttribute('data-dsh-color-key') || ''
+          const frag = document.createDocumentFragment()
+          frag.appendChild(document.createTextNode('[[' + key + ':'))
+          while (span.firstChild) frag.appendChild(span.firstChild)
+          frag.appendChild(document.createTextNode(']]'))
+          span.parentNode.replaceChild(frag, span)
+        }
+      }
+
+      const richDomTimers = new WeakMap()
+      function scheduleRichBlocksDom(root) {
+        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'highlight') !== 'dom') return
+        if (!root || !root.querySelectorAll) return
+        const blocks = []
+        if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
+        root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
+        for (const block of blocks) {
+          if (!block.isConnected) continue
+          if (!block.textContent.includes('[[')) continue
+          if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
+          const old = richDomTimers.get(block)
+          if (old) clearTimeout(old)
+          richDomTimers.set(block, setTimeout(() => {
+            richDomTimers.delete(block)
+            processRichBlock(block)
+          }, 260))
+        }
+      }
+
+
       const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
       const externallyCleared = new WeakSet()
-      const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, previewRoot: null, dirty: true }
+      const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, sheet: null, previewRoot: null, dirty: true }
       const HIGHLIGHT_STYLE_ID = 'dsh-ct-highlight-styles'
+
+      function richMode() {
+        return loadExperimental().richMode === 'dom' ? 'dom' : 'highlight'
+      }
 
       function richEnabled() {
         return loadExperimental().richMarkers === true
@@ -901,7 +1081,20 @@
           ;(document.head || document.body).appendChild(el)
         }
         richState.styleEl = el
+        try {
+          if (!richState.sheet && typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document) {
+            richState.sheet = new CSSStyleSheet()
+            document.adoptedStyleSheets = document.adoptedStyleSheets.concat([richState.sheet])
+          }
+        } catch { richState.sheet = null }
         return el
+      }
+
+      function applyHighlightCss(rulesText) {
+        if (richState.styleEl) richState.styleEl.textContent = rulesText
+        if (richState.sheet) {
+          try { richState.sheet.replaceSync(rulesText) } catch { /* 忽略 */ }
+        }
       }
 
       function clearRichHighlights() {
@@ -911,7 +1104,7 @@
           }
         } catch { /* 忽略 */ }
         richState.names.clear()
-        if (richState.styleEl) richState.styleEl.textContent = ''
+        applyHighlightCss('')
       }
 
       function richTextNodes(block) {
@@ -977,7 +1170,7 @@
           console.warn('[dsh-color-text] 当前宿主不支持 CSS Highlight API，跨格式标记保持原文')
           return
         }
-        if (!richEnabled()) { clearRichHighlights(); return }
+        if (!richEnabled() || richMode() !== 'highlight') { clearRichHighlights(); return }
         const linkEmphasis = linkEmphasisEnabled()
         const dark = isDarkTheme()
         const colorBuckets = new Map()
@@ -998,6 +1191,7 @@
           })
         }
 
+        const maskRanges = []
         const pushEntry = (block, entry) => {
           const color = effectiveColor(entry.key)
           if (!color) return
@@ -1006,6 +1200,9 @@
           for (const range of entry.ranges) {
             colorBuckets.get(bucketKey).ranges.push(range)
             addLinkRanges(block, range, color)
+          }
+          if (entry.masks) {
+            for (const mrange of entry.masks) maskRanges.push(mrange)
           }
         }
 
@@ -1036,7 +1233,9 @@
             const end = m.index + m[0].length - 2
             const range = richRange(block, start, end)
             if (!range) continue
-            entries.push({ key, ranges: [range] })
+            const openRange = richRange(block, m.index, start)
+            const closeRange = richRange(block, end, m.index + m[0].length)
+            entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean) })
           }
           richState.cache.set(block, { text, childCount, entries })
           for (const entry of entries) pushEntry(block, entry)
@@ -1061,8 +1260,17 @@
           CSS.highlights.set(name, new Highlight(...ranges))
           rules.push('::highlight(' + name + '){color:' + mixed + ';text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;}')
         }
-        style.textContent = rules.join('\n')
-        console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size)
+        if (maskRanges.length > 0) {
+          const maskName = 'dsh-ct-mask'
+          richState.names.add(maskName)
+          CSS.highlights.set(maskName, new Highlight(...maskRanges))
+          rules.push('::highlight(' + maskName + '){color:transparent;background-color:transparent;text-decoration:none;-webkit-text-fill-color:transparent;}')
+        }
+        applyHighlightCss(rules.join('\n'))
+        const firstRange = [...colorBuckets.values()][0] && [...colorBuckets.values()][0].ranges[0]
+        console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size +
+          ' masks=' + maskRanges.length + ' names=' + richState.names.size + ' cssLen=' + (richState.styleEl ? richState.styleEl.textContent.length : -1) +
+          ' sheet=' + Boolean(richState.sheet) + ' firstRange=' + (firstRange ? JSON.stringify(firstRange.toString().slice(0, 24)) : 'none'))
       }
 
       function scheduleRichRebuild(delay) {
@@ -1109,7 +1317,11 @@
         try {
           syncActiveRecords()
           for (const root of getContentRoots()) walk(root)
-          scheduleRichRebuild()
+          if (richEnabled() && richMode() === 'dom') {
+            for (const root of getContentRoots()) scheduleRichBlocksDom(root)
+          } else {
+            scheduleRichRebuild()
+          }
         } catch (error) {
           console.warn('[dsh-color-text]', error)
         } finally {
@@ -1613,6 +1825,7 @@
         const [colorMenu, setColorMenu] = React.useState(null)
         const [expRich, setExpRich] = React.useState(() => loadExperimental().richMarkers === true)
         const [expLink, setExpLink] = React.useState(() => loadExperimental().linkEmphasis === true)
+        const [expMode, setExpMode] = React.useState(() => loadExperimental().richMode === 'dom' ? 'dom' : 'highlight')
         const expPreviewRef = React.useRef(null)
         const [ballEnabled, setBallEnabled] = React.useState(() => loadBallPref().enabled)
         const [ballIcon, setBallIcon] = React.useState(() => loadBallPref().icon)
@@ -1659,6 +1872,7 @@
             const exp = loadExperimental()
             setExpRich(exp.richMarkers === true)
             setExpLink(exp.linkEmphasis === true)
+            setExpMode(exp.richMode === 'dom' ? 'dom' : 'highlight')
           }
           const onConflict = () => notify(tr('配置已在别处修改，已重新读取', 'Configuration changed elsewhere; reloaded'), true)
           window.addEventListener('dsh-color-text:experimental', syncExperimental)
@@ -1778,8 +1992,15 @@
 
         React.useEffect(() => {
           richState.previewRoot = expPreviewRef.current
-          if (expRich) scheduleRichRebuild(0)
-        }, [expRich, expLink, tab])
+          const el = expPreviewRef.current
+          if (!expRich) return
+          if (expMode === 'dom') {
+            if (el) el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote').forEach(b => processRichBlockDom(b))
+            if (expLink && el) applyLinkEmphasisDomRoot(el)
+          } else {
+            scheduleRichRebuild(0)
+          }
+        }, [expRich, expLink, expMode, tab])
 
         const relTime = ms => {
           if (!ms) return tr('未知', 'unknown')
@@ -2819,6 +3040,12 @@
                   if (!next) {
                     clearRichHighlights()
                     richState.cache = new WeakMap()
+                    for (const root of getContentRoots()) {
+                      revertRichMarkersDom(root)
+                      revertLinkEmphasisDom(root)
+                    }
+                  } else if ((loadExperimental().richMode || 'highlight') === 'dom') {
+                    for (const root of getContentRoots()) scheduleRichBlocksDom(root)
                   } else {
                     for (const root of getContentRoots()) walk(root)
                     scheduleRichRebuild(0)
@@ -2831,6 +3058,46 @@
                   tr('开启后，[[红:这段 **加粗** 文字]] 这类跨格式的标记也能整体上色；会对该段做 DOM 包裹，流式输出时可能有轻微延迟。',
                      'Allows markers spanning bold/italic/code/math. Wraps DOM ranges; may add a small delay while streaming.'))),
             ),
+            h('div', { style: { display: 'grid', gap: '4px', marginLeft: '40px', fontSize: '12px', opacity: expRich ? 1 : 0.5 } },
+              [
+                ['highlight', tr('高亮模式（默认）', 'Highlight mode'), tr('使用 CSS Highlight API 上色，不移动消息节点；标记括号会以透明方式隐藏，但前后会留出少量空白。较安全。', 'Uses CSS Highlight API. Delimiters are made transparent, leaving a small gap. Safer.')],
+                ['dom', tr('结构模式', 'Structure mode'), tr('直接包裹消息节点，括号被真正删除、排版最干净；但会移动 React 管理的节点，流式输出时可能出错。', 'Wraps DOM nodes so delimiters are truly removed. May break React streaming.')],
+              ].map(([value, label, hint]) => h('label', {
+                key: value,
+                title: hint,
+                style: { display: 'flex', gap: '6px', alignItems: 'center', cursor: expRich ? 'pointer' : 'default' },
+              },
+                h('input', {
+                  type: 'radio',
+                  name: 'dsh-ct-rich-mode',
+                  checked: expMode === value,
+                  disabled: !expRich,
+                  onChange: () => {
+                    saveExperimental({ richMode: value })
+                    setExpMode(value)
+                    const el = expPreviewRef.current
+                    if (value === 'dom') {
+                      clearRichHighlights()
+                      for (const root of getContentRoots()) {
+                        walk(root)
+                        scheduleRichBlocksDom(root)
+                      }
+                      if (el) el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote').forEach(b => processRichBlockDom(b))
+                    } else {
+                      for (const root of getContentRoots()) {
+                        revertRichMarkersDom(root)
+                        revertLinkEmphasisDom(root)
+                      }
+                      if (el) revertRichMarkersDom(el)
+                      richState.cache = new WeakMap()
+                      scheduleRichRebuild(0)
+                    }
+                  },
+                }),
+                label,
+                h('span', { title: hint, style: { opacity: 0.5, cursor: 'help' } }, 'ⓘ'),
+              )),
+            ),
             h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '12.5px', cursor: 'pointer', opacity: expRich ? 1 : 0.55 } },
               h('input', {
                 type: 'checkbox',
@@ -2840,8 +3107,17 @@
                   const next = e.target.checked
                   saveExperimental({ linkEmphasis: next })
                   setExpLink(next)
-                  richState.dirty = true
-                  scheduleRichRebuild(0)
+                  if (expMode === 'dom') {
+                    for (const root of getContentRoots()) {
+                      if (next) applyLinkEmphasisDomRoot(root)
+                      else revertLinkEmphasisDom(root)
+                    }
+                    const el = expPreviewRef.current
+                    if (el) { if (next) applyLinkEmphasisDomRoot(el); else revertLinkEmphasisDom(el) }
+                  } else {
+                    richState.dirty = true
+                    scheduleRichRebuild(0)
+                  }
                 },
               }),
               h('span', null,
@@ -2862,6 +3138,33 @@
                 },
                 style: Object.assign({}, inputStyle, { cursor: 'pointer', fontSize: '11.5px', padding: '2px 8px' }),
               }, tr('重新应用', 'Re-apply')),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  try {
+                    const root = expPreviewRef.current
+                    const target = root && root.querySelector('p')
+                    if (!target || typeof Highlight !== 'function' || !CSS.highlights) {
+                      console.warn('[dsh-color-text] 自检不可用：缺少 Highlight 或段落')
+                      return
+                    }
+                    const r = document.createRange()
+                    r.selectNodeContents(target)
+                    CSS.highlights.set('dsh-ct-selftest', new Highlight(r))
+                    const st = document.getElementById(HIGHLIGHT_STYLE_ID) || ensureHighlightStyleEl()
+                    st.textContent = (st.textContent || '') + '\n::highlight(dsh-ct-selftest){background-color:#ff9800;color:#111;}'
+                    if (richState.sheet) {
+                      try { richState.sheet.replaceSync(st.textContent) } catch { /* 忽略 */ }
+                    }
+                    console.info('[dsh-color-text] 自检已应用：示例首段应出现橙色背景，3 秒后清除')
+                    setTimeout(() => {
+                      try { CSS.highlights.delete('dsh-ct-selftest') } catch { /* 忽略 */ }
+                      scheduleRichRebuild(0)
+                    }, 3000)
+                  } catch (error) { console.warn('[dsh-color-text] 自检失败', error) }
+                },
+                style: Object.assign({}, inputStyle, { cursor: 'pointer', fontSize: '11.5px', padding: '2px 8px' }),
+              }, tr('高亮自检', 'Highlight self-test')),
             ),
             h('div', {
               ref: expPreviewRef,
