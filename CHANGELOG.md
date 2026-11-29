@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.0 (2026-11-29)
+
+- 结构模式改为「克隆渲染」：原块设为隐藏，旁边插入处理后的克隆，不再移动 React 持有的子节点
+- 认证路由补 `requestBody: 'buffered'`（修复 GET 在桥接层提前失败/400）
+- PUT 读取前先检查 Content-Length
+- 结构模式未知色名不再阻断后续标记
+- 空色板 `paletteInitialized` 时视为同步完成
+- 高亮诊断日志改为需 `localStorage['dsh-color-text:debug']='1'` 才输出
+
 ## 2.4.1 (2026-11-29)
 
 - 链接强调恢复为「同色系提亮 + 实线下划线」，去掉灰底

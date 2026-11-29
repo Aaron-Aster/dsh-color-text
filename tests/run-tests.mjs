@@ -1085,7 +1085,7 @@ await test('7. Audit regression guards: no DOM range surgery, highlight API path
   assert.ok(clientSrc.includes('CSS.highlights'), 'rich markers must use CSS Highlight API')
   assert.ok(clientSrc.includes("scope: 'group-targets'"), 'ball quick toggle must use atomic group-targets patch')
   const hostSrc = await fsp.readFile(path.join(ROOT, 'index.js'), 'utf8')
-  assert.ok(hostSrc.includes('connection.fetch') && hostSrc.includes('register({{ path, methods, fetch: handler }})'.replace('{{ path, methods, fetch: handler }}', '{ path, methods, fetch: handler }')), 'host must register authenticated connection routes')
+  assert.ok(hostSrc.includes('connection.fetch') && hostSrc.includes("requestBody: 'buffered'"), 'host must register authenticated connection routes with requestBody')
   assert.ok(hostSrc.includes('baseRev'), 'host must enforce revision conflicts')
 })
 

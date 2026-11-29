@@ -431,6 +431,7 @@
             paletteChanged = true
           }
           const paletteSaved = Array.isArray(cfg.palette) && cfg.palette.length > 0
+          if (cfg.paletteInitialized === true) hostPaletteLoaded = true
           if (paletteSaved || cfg.paletteInitialized === true) {
             const palette = createEmptyPalette()
             for (const item of cfg.palette) {
@@ -929,8 +930,7 @@
         return range
       }
 
-      function processRichBlockDom(block) {
-        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
+      function processRichBlockCore(block) {
         if (!block || !block.isConnected) return
         if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
         try {
@@ -940,20 +940,15 @@
             const full = nodes.map(n => n.nodeValue).join('')
             if (!full.includes('[[')) return
             RICH_MARK.lastIndex = 0
-            const m = RICH_MARK.exec(full)
+            let m = null
+            RICH_MARK.lastIndex = 0
+            let cand
+            while ((cand = RICH_MARK.exec(full)) !== null) {
+              if (effectiveColor(cand[1])) { m = cand; break }
+            }
             if (!m) return
             const key = m[1]
             const color = effectiveColor(key)
-            if (!color) {
-              // 未知颜色：跳过该处，避免死循环
-              const skip = block.textContent.indexOf(m[0])
-              if (skip < 0) return
-              const node = collectTextNodesDom(block)
-              const tmp = pointAtDom(node, skip)
-              if (!tmp) return
-              // 用零宽标记临时替换不可行，直接返回避免卡死
-              return
-            }
             const start = m.index
             const innerStart = start + key.length + 3
             const end = start + m[0].length
@@ -1027,6 +1022,65 @@
         root.querySelectorAll('span[data-dsh-rich="1"] a *').forEach(el => {
           try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
         })
+      }
+
+
+      const structureClones = new WeakMap()
+      const structureOriginals = new Set()
+
+      function revertRichClones(root) {
+        const scope = root && root.querySelectorAll ? root : document
+        scope.querySelectorAll('[data-dsh-rich-hidden="1"]').forEach(original => {
+          original.style.removeProperty('display')
+          original.removeAttribute('aria-hidden')
+          original.removeAttribute('data-dsh-rich-hidden')
+          structureOriginals.delete(original)
+        })
+        scope.querySelectorAll('[data-dsh-rich-clone="1"]').forEach(clone => {
+          structureClones.delete(clone)
+          if (clone.parentNode) clone.parentNode.removeChild(clone)
+        })
+      }
+
+      function processRichBlockDom(block) {
+        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
+        if (!block || !block.isConnected) return
+        if (block.hasAttribute && block.hasAttribute('data-dsh-rich-clone')) return
+        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
+        if (!block.textContent.includes('[[')) return
+        // 仅在流式结束后处理：宿主仍在流式时文本会频繁变化，先跳过
+        if (block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) return
+        let clone = null
+        for (const [c, orig] of structureClones) { if (orig === block) { clone = c; break } }
+        if (clone && clone.textContent === block.textContent) return
+        if (clone) {
+          structureClones.delete(clone)
+          if (clone.parentNode) clone.parentNode.removeChild(clone)
+        }
+        if (!block.parentNode) return
+        const next = block.cloneNode(true)
+        next.removeAttribute('id')
+        next.setAttribute('data-dsh-rich-clone', '1')
+        next.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'))
+        next.style.visibility = 'hidden'
+        block.parentNode.insertBefore(next, block.nextSibling)
+        try {
+          processRichBlockCore(next)
+        } catch (error) {
+          console.warn('[dsh-color-text] 结构模式克隆处理失败', error)
+          if (next.parentNode) next.parentNode.removeChild(next)
+          return
+        }
+        if (!next.querySelector('span[data-dsh-rich="1"]')) {
+          if (next.parentNode) next.parentNode.removeChild(next)
+          return
+        }
+        next.style.removeProperty('visibility')
+        structureClones.set(next, block)
+        structureOriginals.add(block)
+        block.setAttribute('data-dsh-rich-hidden', '1')
+        block.setAttribute('aria-hidden', 'true')
+        block.style.setProperty('display', 'none', 'important')
       }
 
       function revertRichMarkersDom(root) {
@@ -1297,8 +1351,9 @@
           rules.push('::highlight(' + maskName + '){color:transparent;background-color:transparent;text-decoration:none;-webkit-text-fill-color:transparent;}')
         }
         applyHighlightCss(rules.join('\n'))
-        const firstRange = [...colorBuckets.values()][0] && [...colorBuckets.values()][0].ranges[0]
-        console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size +
+        const debug = (() => { try { return localStorage.getItem('dsh-color-text:debug') === '1' } catch { return false } })()
+        const firstRange = debug ? ([...colorBuckets.values()][0] && [...colorBuckets.values()][0].ranges[0]) : null
+        if (debug) console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size +
           ' links=' + linkBuckets.size + ' masks=' + maskRanges.length + ' names=' + richState.names.size + ' cssLen=' + (richState.styleEl ? richState.styleEl.textContent.length : -1) +
           ' sheet=' + Boolean(richState.sheet) + ' firstRange=' + (firstRange ? JSON.stringify(firstRange.toString().slice(0, 24)) : 'none'))
       }
@@ -3078,6 +3133,7 @@
                       revertRichMarkersDom(root)
                       revertLinkEmphasisDom(root)
                     }
+                    revertRichClones(document)
                     const preview = expPreviewRef.current
                     if (preview) {
                       revertRichMarkersDom(preview)
@@ -3123,6 +3179,7 @@
                       }
                       if (el) el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote').forEach(b => processRichBlockDom(b))
                     } else {
+                      revertRichClones(document)
                       for (const root of getContentRoots()) {
                         revertRichMarkersDom(root)
                         revertLinkEmphasisDom(root)

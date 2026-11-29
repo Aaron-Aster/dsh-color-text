@@ -725,7 +725,7 @@ export function apply(ctx) {
     const connection = ctx.connection && ctx.connection.fetch
     if (connection && typeof connection.register === 'function') {
       try {
-        const dispose = connection.register({ path, methods, fetch: handler })
+        const dispose = connection.register({ path, methods, requestBody: 'buffered', fetch: handler })
         if (typeof dispose === 'function') routeDisposers.push(dispose)
         return true
       } catch (error) {
@@ -798,6 +798,8 @@ export function apply(ctx) {
       if (method === 'PUT') {
         const contentType = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
         if (contentType !== 'application/json') return jsonResponse(415, { ok: false, error: 'content type must be application/json' })
+        const declared = Number(request.headers.get('content-length') || 0)
+        if (declared > MAX_BODY) return jsonResponse(413, { ok: false, error: 'body too large' })
         const raw = await request.text()
         if (raw.length > MAX_BODY) return jsonResponse(413, { ok: false, error: 'body too large' })
         let parsedBody
