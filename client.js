@@ -904,24 +904,21 @@
         return true
       }
 
-      function syncActiveRecords() {
-        for (const rec of activeRecords) {
-          if (externallyCleared.has(rec.textNode)) {
-            externallyCleared.delete(rec.textNode)
-            if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
-            nodeRecords.delete(rec.textNode)
-            activeRecords.delete(rec)
-            continue
-          }
-          if (!rec.textNode.isConnected) {
-            if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
-            nodeRecords.delete(rec.textNode)
-            activeRecords.delete(rec)
-            continue
-          }
-          if (rec.textNode.nodeValue !== '') {
-            applyTextRecord(rec.textNode, rec.textNode.nodeValue)
-          }
+      function updateTextNode(node, roots) {
+        const rec = nodeRecords.get(node)
+        if (!rec && (!node.nodeValue || !node.nodeValue.includes('[['))) return
+        const eligible = node.isConnected && roots.some(root => root.contains(node)) && !shouldSkipElement(node.parentElement)
+        const cleared = externallyCleared.delete(node)
+        if (!eligible || cleared) {
+          if (!rec) return
+          if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
+          nodeRecords.delete(node)
+          activeRecords.delete(rec)
+          if (!cleared && node.nodeValue === '') node.nodeValue = rec.raw
+          return
+        }
+        if (node.nodeValue !== '' || (rec && (rec.wrap.parentNode !== node.parentNode || rec.wrap.nextSibling !== node))) {
+          applyTextRecord(node, node.nodeValue || rec.raw)
         }
       }
 
@@ -1178,43 +1175,53 @@
         structureCache.get(block).managedStyle = block.getAttribute('style')
       }
 
-      const richDomTimers = new WeakMap()
-      let structureRoots = new Set()
-      let structureTimer = 0
+      const structureRoots = new Set()
+      let structureFrame = null
+      const STRUCTURE_BATCH_SIZE = 8
+
+      function queueStructureBlocks(root) {
+        if (root.matches?.(RICH_BLOCKS)) structureDirtyBlocks.add(root)
+        root.querySelectorAll(RICH_BLOCKS).forEach(block => {
+          if (block.textContent.includes('[[') || structureCache.has(block)) structureDirtyBlocks.add(block)
+        })
+      }
 
       function runStructurePass() {
-        if (structureTimer) { richTimers.delete(structureTimer); structureTimer = 0 }
-        const onlyDirty = structureDirtyBlocks.size > 0
-        for (const root of structureRoots) {
-          if (!root || !root.isConnected) continue
-          let blocks
-          if (onlyDirty) {
-            blocks = Array.from(structureDirtyBlocks).filter(b => b.isConnected && (root === b || root.contains(b)))
-          } else {
-            blocks = []
-            if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
-            root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
-          }
-          for (const block of blocks) {
-            if (block.closest('[data-dsh-rich-clone]')) continue
-            if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
-            processRichBlockDom(block)
-          }
+        structureFrame = null
+        if (!richEnabled() || richMode() !== 'dom') {
+          clearStructureQueue()
+          return
         }
-        for (const block of Array.from(structureDirtyBlocks)) if (!block.isConnected) structureDirtyBlocks.delete(block)
+        for (const root of structureRoots) if (root.isConnected) queueStructureBlocks(root)
+        structureRoots.clear()
+        let processed = 0
+        for (const block of structureDirtyBlocks) {
+          structureDirtyBlocks.delete(block)
+          if (!block.isConnected || block.closest('[data-dsh-rich-clone]')) continue
+          if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
+          processRichBlockDom(block)
+          if (++processed >= STRUCTURE_BATCH_SIZE) break
+        }
+        scheduleStructurePass()
+      }
+
+      function scheduleStructurePass() {
+        if (structureFrame !== null || (!structureRoots.size && !structureDirtyBlocks.size)) return
+        structureFrame = requestAnimationFrame(runStructurePass)
+      }
+
+      function clearStructureQueue() {
+        if (structureFrame !== null) cancelAnimationFrame(structureFrame)
+        structureFrame = null
+        structureRoots.clear()
         structureDirtyBlocks.clear()
-        structureRoots = new Set()
       }
 
       function scheduleRichBlocksDom(root) {
-        if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
-        if (!root || !root.querySelectorAll) return
+        if (!richEnabled() || richMode() !== 'dom' || !root?.querySelectorAll) return
         structureRoots.add(root)
-        if (structureTimer) return
-        structureTimer = window.setTimeout(runStructurePass, 220)
-        richTimers.add(structureTimer)
+        scheduleStructurePass()
       }
-
 
       const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
       const externallyCleared = new WeakSet()
@@ -1466,10 +1473,7 @@
         }
         applyHighlightCss(rules.join('\n'))
         const debug = (() => { try { return localStorage.getItem('dsh-color-text:debug') === '1' } catch { return false } })()
-        const firstRange = debug ? ([...colorBuckets.values()][0] && [...colorBuckets.values()][0].ranges[0]) : null
-        if (debug) console.info('[dsh-color-text] highlight rebuild: blocks=' + collectRichBlocks().length + ' colors=' + colorBuckets.size + ' links=' + linkBuckets.size +
-          ' links=' + linkBuckets.size + ' masks=' + maskRanges.length + ' names=' + richState.names.size + ' cssLen=' + (richState.styleEl ? richState.styleEl.textContent.length : -1) +
-          ' sheet=' + Boolean(richState.sheet) + ' firstRange=' + (firstRange ? JSON.stringify(firstRange.toString().slice(0, 24)) : 'none'))
+        if (debug) console.info('[dsh-color-text] highlight ranges:', colorBuckets.size, linkBuckets.size, maskRanges.length)
       }
 
       function scheduleRichRebuild(delay) {
@@ -1493,14 +1497,17 @@
         return loadExperimental().linkEmphasis === true
       }
 
+      const ordinaryRoots = new Set()
+      const ordinaryTextNodes = new Set()
+      const ordinarySubtrees = new Set()
+      let ordinaryNeedsSweep = false
+
       function walk(root) {
         if (!root) return
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
           acceptNode(node) {
-            const p = node.parentElement
-            if (shouldSkipElement(p)) return NodeFilter.FILTER_REJECT
-            if (!node.nodeValue || node.nodeValue.indexOf('[[') < 0) return NodeFilter.FILTER_REJECT
-            return NodeFilter.FILTER_ACCEPT
+            if (!node.nodeValue || !node.nodeValue.includes('[[')) return NodeFilter.FILTER_REJECT
+            return shouldSkipElement(node.parentElement) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
           },
         })
         const nodes = []
@@ -1513,15 +1520,35 @@
         scheduled = false
         if (!document.body) return
         try {
-          syncActiveRecords()
-          for (const [original, record] of structureCache) {
-            if (!original.isConnected || richBlockRoot(original) !== record.root ||
-                original.parentNode !== record.parent || original.nextSibling !== record.clone) releaseBlockClone(original)
+          const roots = getContentRoots()
+          const newRoots = new Set(roots.filter(root => !ordinaryRoots.has(root)))
+          const rootsChanged = newRoots.size > 0 || roots.length !== ordinaryRoots.size
+          const sweep = ordinaryNeedsSweep || rootsChanged
+          ordinaryNeedsSweep = false
+          if (sweep) {
+            for (const rec of activeRecords) updateTextNode(rec.textNode, roots)
+            for (const [original, record] of structureCache) {
+              if (!original.isConnected || richBlockRoot(original) !== record.root ||
+                  original.parentNode !== record.parent || original.nextSibling !== record.clone) releaseBlockClone(original)
+            }
           }
-          for (const root of getContentRoots()) walk(root)
+          ordinaryRoots.clear()
+          for (const root of roots) ordinaryRoots.add(root)
+          for (const node of ordinaryTextNodes) updateTextNode(node, roots)
+          ordinaryTextNodes.clear()
+          for (const root of newRoots) walk(root)
+          for (const subtree of ordinarySubtrees) {
+            if (!subtree.isConnected || shouldSkipElement(subtree) ||
+                !roots.some(root => root.contains(subtree) && !newRoots.has(root))) continue
+            let parent = subtree.parentElement
+            while (parent && !ordinarySubtrees.has(parent)) parent = parent.parentElement
+            if (!parent) walk(subtree)
+          }
+          ordinarySubtrees.clear()
           if (richEnabled() && richMode() === 'dom') {
-            for (const root of getContentRoots()) scheduleRichBlocksDom(root)
-          } else {
+            for (const root of newRoots) scheduleRichBlocksDom(root)
+            scheduleStructurePass()
+          } else if (richEnabled()) {
             scheduleRichRebuild()
           }
         } catch (error) {
@@ -3284,6 +3311,7 @@
                   saveExperimental({ richMarkers: next })
                   setExpRich(next)
                   if (!next) {
+                    clearStructureQueue()
                     clearRichHighlights()
                     richState.cache = new WeakMap()
                     revertRichClones(document)
@@ -3327,6 +3355,7 @@
                       }
                       if (el) el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote').forEach(b => processRichBlockDom(b))
                     } else {
+                      clearStructureQueue()
                       revertRichClones(document)
                       richState.cache = new WeakMap()
                       scheduleRichRebuild(0)
@@ -3892,25 +3921,53 @@
           if (!document.body || observer) return
           observer = new MutationObserver((records) => {
             const roots = getContentRoots()
+            const mode = richEnabled() ? richMode() : null
             for (const rec of records) {
-              if (rec.type !== 'attributes' || rec.target.closest('[data-dsh-rich-clone]')) continue
+              const target = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
+              if (!target || target.closest('[data-dsh-color-wrap],[data-dsh-rich-clone]')) continue
+              const inFlow = roots.some(root => root.contains(target))
+              if (rec.type === 'characterData' && inFlow) {
+                const node = rec.target
+                if (nodeRecords.has(node) || node.nodeValue?.includes('[[')) ordinaryTextNodes.add(node)
+              } else if (rec.type === 'childList') {
+                if (inFlow) {
+                  for (const node of rec.addedNodes || []) {
+                    if (node.nodeType === 3) ordinaryTextNodes.add(node)
+                    if (node.nodeType === 1) ordinarySubtrees.add(node)
+                  }
+                  if (Array.from(rec.removedNodes || []).some(node =>
+                    node.nodeType !== 1 || !node.matches('[data-dsh-color-wrap],[data-dsh-rich-clone]'))) ordinaryNeedsSweep = true
+                } else if (Array.from(rec.removedNodes || []).some(node =>
+                  node.nodeType === 1 && Array.from(ordinaryRoots).some(root => node.contains(root)))) ordinaryNeedsSweep = true
+              } else if (rec.type === 'attributes' && rec.attributeName === 'contenteditable' && inFlow) {
+                ordinaryNeedsSweep = true
+                ordinarySubtrees.add(target)
+              }
+            }
+            for (const rec of records) {
+              if (mode !== 'dom' || rec.type !== 'attributes' || rec.target.closest('[data-dsh-rich-clone]')) continue
               const target = rec.target
               if (!roots.some(root => root.contains(target) || target.contains(root)) &&
                   !Array.from(richPreviewRoots).some(root => root.contains(target) || target.contains(root))) continue
               if (rec.attributeName === 'style' &&
                   structureCache.get(target)?.managedStyle === target.getAttribute('style')) continue
-              for (const block of structureCache.keys()) {
-                if (target.contains(block)) releaseBlockClone(block)
+              const block = target.closest(RICH_BLOCKS)
+              if (block) structureDirtyBlocks.add(block)
+              structureRoots.add(target)
+              for (const active of structureCache.keys()) {
+                if (target.contains(active)) releaseBlockClone(active)
               }
             }
             for (const rec of records) {
-              if (rec.type === 'childList') {
+              if (rec.type === 'childList' && mode) {
+                const target = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
+                if (!target || !roots.some(root => root.contains(target)) || target.closest('[data-dsh-rich-clone],[data-dsh-color-wrap]')) continue
                 const candidates = []
                 const host = rec.target && (rec.target.nodeType === 1 ? rec.target : rec.target.parentElement)
                 if (host && host.closest) { const b = host.closest(RICH_BLOCKS); if (b) candidates.push(b) }
                 if (rec.addedNodes) {
                   for (const node of rec.addedNodes) {
-                    if (node.nodeType !== 1) continue
+                    if (node.nodeType !== 1 || node.matches('[data-dsh-rich-clone],[data-dsh-color-wrap]')) continue
                     if (node.matches && node.matches(RICH_BLOCKS)) candidates.push(node)
                     if (node.querySelectorAll) node.querySelectorAll(RICH_BLOCKS).forEach(b => candidates.push(b))
                     const near = node.closest && node.closest(RICH_BLOCKS)
@@ -3920,19 +3977,19 @@
                 for (const blk of candidates) {
                   if (!blk.isConnected) continue
                   richState.cache.delete(blk)
-                  if (richMode() === 'highlight') richDirtyBlocks.add(blk)
-                  if (richMode() === 'dom') structureDirtyBlocks.add(blk)
+                  if (mode === 'highlight') richDirtyBlocks.add(blk)
+                  if (mode === 'dom') structureDirtyBlocks.add(blk)
                 }
               }
               if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3) {
-                if (rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 && nodeRecords.has(rec.target)) {
+                if (rec.target.nodeValue === '' && nodeRecords.has(rec.target)) {
                   externallyCleared.add(rec.target)
                 }
                 const dataBlk = rec.target.parentElement && rec.target.parentElement.closest ? rec.target.parentElement.closest(RICH_BLOCKS) : null
-                if (dataBlk && richMode() === 'dom') structureDirtyBlocks.add(dataBlk)
+                if (dataBlk && mode === 'dom' && roots.some(root => root.contains(dataBlk))) structureDirtyBlocks.add(dataBlk)
               }
             }
-            let relevant = structureCache.size > 0 && records.some(rec => rec.removedNodes && rec.removedNodes.length)
+            let relevant = ordinaryNeedsSweep || ordinaryTextNodes.size > 0 || ordinarySubtrees.size > 0
             for (const rec of records) {
               const t = rec.target
               const el = t && t.nodeType === 1 ? t : (t ? t.parentElement : null)
@@ -3970,7 +4027,7 @@
             }
             if (relevant) schedule()
           })
-          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style'] })
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style', 'contenteditable'] })
 
           // 监听宿主深/浅色主题切换，实时重算对话文字对比度与 UI 表面色
           let lastDark = isDarkTheme()
@@ -4076,9 +4133,11 @@
             observer = null
           }
           try { revertRichClones(document) } catch { /* 忽略 */ }
-          if (structureTimer) { try { window.clearTimeout(structureTimer) } catch { /* 忽略 */ } structureTimer = 0 }
-          structureRoots = new Set()
-          structureDirtyBlocks.clear()
+          clearStructureQueue()
+          ordinaryRoots.clear()
+          ordinaryTextNodes.clear()
+          ordinarySubtrees.clear()
+          ordinaryNeedsSweep = false
           richDirtyBlocks.clear()
           for (const t of richTimers) { try { window.clearTimeout(t) } catch { /* 忽略 */ } }
           richTimers.clear()

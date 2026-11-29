@@ -157,7 +157,7 @@ class MockElement extends MockNode {
     this.childNodes.splice(idx, 1)
     child.parentNode = null
     if (this.ownerDocument) {
-      this.ownerDocument._recordMutation({ type: 'childList', target: this, addedNodes: [] })
+      this.ownerDocument._recordMutation({ type: 'childList', target: this, addedNodes: [], removedNodes: [child] })
     }
     return child
   }
@@ -165,6 +165,7 @@ class MockElement extends MockNode {
     return this.childNodes.map(c => c.textContent).join('')
   }
   set textContent(v) {
+    const removedNodes = this.childNodes.slice()
     for (const c of this.childNodes) c.parentNode = null
     this.childNodes.length = 0
     if (v !== '' && v !== null && v !== undefined) {
@@ -173,7 +174,7 @@ class MockElement extends MockNode {
       this.childNodes.push(t)
     }
     if (this.ownerDocument) {
-      this.ownerDocument._recordMutation({ type: 'childList', target: this, addedNodes: [] })
+      this.ownerDocument._recordMutation({ type: 'childList', target: this, addedNodes: this.childNodes.slice(), removedNodes })
     }
   }
   matches(sel) { return matchesSelectorList(this, sel) }
@@ -1116,6 +1117,63 @@ await test('7. Audit regression guards: no DOM range surgery, highlight API path
   const hostSrc = await fsp.readFile(path.join(ROOT, 'index.js'), 'utf8')
   assert.ok(hostSrc.includes('connection.fetch') && hostSrc.includes("requestBody: 'buffered'"), 'host must register authenticated connection routes with requestBody')
   assert.ok(hostSrc.includes('baseRev'), 'host must enforce revision conflicts')
+})
+
+await test('8. Incremental text processing leaves chat history untouched and discovers new roots', async () => {
+  const { doc, loadedModule, flushAll } = createClientEnv()
+  const appendParagraph = (parent, text) => {
+    const p = doc.createElement('p')
+    const source = doc.createTextNode(text)
+    p.appendChild(source)
+    parent.appendChild(p)
+    return { p, source }
+  }
+  const appendFlow = () => {
+    const flow = doc.createElement('div')
+    flow.setAttribute('data-slot', 'conversation.chat.flow')
+    doc.body.appendChild(flow)
+    return flow
+  }
+
+  const flow = appendFlow()
+  for (let i = 0; i < 250; i++) appendParagraph(flow, 'History ' + i)
+  const tail = appendParagraph(flow, 'Streaming')
+  const dispose = loadedModule.apply({})
+  flushAll()
+
+  let walks = 0
+  const createTreeWalker = doc.createTreeWalker
+  doc.createTreeWalker = (...args) => {
+    walks++
+    return createTreeWalker(...args)
+  }
+
+  tail.source.nodeValue = '[[红:new text]]'
+  flushAll()
+  assert.equal(tail.p.textContent, 'new text')
+  assert.equal(walks, 0, 'Tail changes must not use a tree walk')
+
+  tail.source.nodeValue = 'transient'
+  tail.source.nodeValue = ''
+  const added = appendParagraph(flow, '[[绿:added]]')
+  flushAll()
+  assert.equal(tail.p.textContent, '')
+  assert.equal(added.p.textContent, 'added')
+  assert.equal(walks, 1, 'Scan only the newly appended paragraph')
+
+  const outside = doc.createElement('aside')
+  doc.body.appendChild(outside)
+  outside.appendChild(added.p)
+  flushAll()
+  assert.equal(added.p.textContent, '[[绿:added]]')
+  assert.equal(added.p.querySelectorAll('[data-dsh-color-wrap]').length, 0)
+
+  doc.body.removeChild(flow)
+  const newFlow = appendFlow()
+  const first = appendParagraph(newFlow, '[[红:replacement flow]]')
+  flushAll()
+  assert.equal(first.p.textContent, 'replacement flow')
+  dispose()
 })
 
 console.log(`\nAll ${passed} release test suites passed.\n`)
