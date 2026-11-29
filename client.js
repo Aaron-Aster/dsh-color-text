@@ -41,6 +41,7 @@
       function saveExperimental(patch) {
         const next = Object.assign(loadExperimental(), patch)
         try { localStorage.setItem(EXPERIMENTAL_KEY, JSON.stringify(next)) } catch { /* 忽略 */ }
+        try { window.dispatchEvent(new Event('dsh-color-text:experimental')) } catch { /* 忽略 */ }
         return next
       }
 
@@ -356,6 +357,7 @@
       }
       let injectedPrompt = ''
       let hostPaletteLoaded = false
+      let hostRev = 0
 
       function loadBallPref() {
         try {
@@ -402,6 +404,7 @@
       function applyHostPayload(data, options = {}) {
         if (!data || !data.config) return
         const cfg = data.config
+        if (Number.isInteger(cfg.rev) && cfg.rev >= 0) hostRev = cfg.rev
         if (options.updateModel !== false) {
           userConfig = {
             enabled: cfg.enabled !== false,
@@ -422,7 +425,8 @@
             state.autoLightContrast = cfg.autoLightContrast
             paletteChanged = true
           }
-          if (Array.isArray(cfg.palette) && cfg.palette.length > 0) {
+          const paletteSaved = Array.isArray(cfg.palette) && cfg.palette.length > 0
+          if (paletteSaved || cfg.paletteInitialized === true) {
             const palette = createEmptyPalette()
             for (const item of cfg.palette) {
               if (!item || typeof item.name !== 'string' || typeof item.color !== 'string') continue
@@ -478,6 +482,7 @@
                 headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
                 body: JSON.stringify({
                   scope: 'palette',
+                  baseRev: hostRev,
                   autoLightContrast: state.autoLightContrast !== false,
                   palette: serializePaletteArray(),
                 }),
@@ -485,9 +490,14 @@
               if (res.ok) {
                 const data = await res.json()
                 if (typeof data.prompt === 'string') injectedPrompt = data.prompt
+                if (data.config && Number.isInteger(data.config.rev)) hostRev = data.config.rev
                 hostPaletteLoaded = true
                 resolve(true)
                 return
+              }
+              if (res.status === 409) {
+                await fetchHostConfig()
+                try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
               }
               resolve(false)
             } catch {
@@ -507,14 +517,22 @@
             headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
             body: JSON.stringify({
               scope: 'model',
+              baseRev: hostRev,
               enabled: nextModel.enabled !== false,
               ignoreSubagents: nextModel.ignoreSubagents !== false,
               promptLang: nextModel.promptLang === 'en' ? 'en' : 'zh',
               groups: nextModel.groups || [],
             }),
           })
-          if (!res.ok) return null
+          if (!res.ok) {
+            if (res.status === 409) {
+              await fetchHostConfig()
+              try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
+            }
+            return null
+          }
           const data = await res.json()
+          if (data.config && Number.isInteger(data.config.rev)) hostRev = data.config.rev
           applyHostPayload(data, { updatePalette: false, updateModel: true, emitModelEvent: true })
           return data
         } catch {
@@ -816,6 +834,13 @@
 
       function syncActiveRecords() {
         for (const rec of activeRecords) {
+          if (externallyCleared.has(rec.textNode)) {
+            externallyCleared.delete(rec.textNode)
+            if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
+            nodeRecords.delete(rec.textNode)
+            activeRecords.delete(rec)
+            continue
+          }
           if (!rec.textNode.isConnected) {
             if (rec.wrap.parentNode) rec.wrap.parentNode.removeChild(rec.wrap)
             nodeRecords.delete(rec.textNode)
@@ -856,19 +881,46 @@
           }
           if (document.querySelector('[data-slot]')) return []
         } catch { /* 选择器异常时回退 */ }
-        return document.body ? [document.body] : []
+        return []
       }
 
-      const RICH_MARK = /\[\[([#a-zA-Z0-9_\-\u4e00-\u9fa5]{1,16}):((?:(?!\[\[|\]\])[^\n]){1,400}?)\]\]/g
+      const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
+      const externallyCleared = new WeakSet()
+      const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, previewRoot: null, dirty: true }
+      const HIGHLIGHT_STYLE_ID = 'dsh-ct-highlight-styles'
 
-      function collectTextNodes(block) {
+      function richEnabled() {
+        return loadExperimental().richMarkers === true
+      }
+
+      function ensureHighlightStyleEl() {
+        let el = document.getElementById(HIGHLIGHT_STYLE_ID)
+        if (!el) {
+          el = document.createElement('style')
+          el.id = HIGHLIGHT_STYLE_ID
+          ;(document.head || document.body).appendChild(el)
+        }
+        richState.styleEl = el
+        return el
+      }
+
+      function clearRichHighlights() {
+        try {
+          if (typeof CSS !== 'undefined' && CSS.highlights) {
+            for (const name of richState.names) CSS.highlights.delete(name)
+          }
+        } catch { /* 忽略 */ }
+        richState.names.clear()
+        if (richState.styleEl) richState.styleEl.textContent = ''
+      }
+
+      function richTextNodes(block) {
         const nodes = []
         const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
           acceptNode(node) {
-            const p = node.parentElement
-            if (!p) return NodeFilter.FILTER_REJECT
-            if (p.closest('[data-dsh-color]')) return NodeFilter.FILTER_REJECT
-            if (p.closest('pre,code,script,style,textarea,kbd,samp,svg,math')) return NodeFilter.FILTER_REJECT
+            const parent = node.parentElement
+            if (!parent) return NodeFilter.FILTER_REJECT
+            if (parent.closest('script,style,textarea,noscript')) return NodeFilter.FILTER_REJECT
             return NodeFilter.FILTER_ACCEPT
           },
         })
@@ -876,7 +928,7 @@
         return nodes
       }
 
-      function pointAt(nodes, offset) {
+      function richPointAt(nodes, offset) {
         let acc = 0
         for (const node of nodes) {
           const len = node.nodeValue.length
@@ -887,153 +939,147 @@
         return last ? { node: last, offset: last.nodeValue.length } : null
       }
 
-      function makeRange(block, start, end) {
-        const nodes = collectTextNodes(block)
-        const a = pointAt(nodes, start)
-        const b = pointAt(nodes, end)
+      function richRange(block, start, end) {
+        if (end <= start) return null
+        const nodes = richTextNodes(block)
+        const a = richPointAt(nodes, start)
+        const b = richPointAt(nodes, end)
         if (!a || !b) return null
-        const range = document.createRange()
-        range.setStart(a.node, a.offset)
-        range.setEnd(b.node, b.offset)
-        return range
+        try {
+          const range = document.createRange()
+          range.setStart(a.node, a.offset)
+          range.setEnd(b.node, b.offset)
+          return range
+        } catch { return null }
       }
 
-      function processRichBlock(block) {
-        if (loadExperimental().richMarkers !== true) return
-        if (!block || !block.isConnected) return
-        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
-        try {
-          for (let guard = 0; guard < 40; guard++) {
-            if (!block.isConnected) return
-            const nodes = collectTextNodes(block)
-            const full = nodes.map(n => n.nodeValue).join('')
-            if (!full.includes('[[')) return
-            RICH_MARK.lastIndex = 0
-            const m = RICH_MARK.exec(full)
-            if (!m) return
-            const key = m[1]
-            const color = effectiveColor(key)
-            if (!color) {
-              // 未知颜色：跳过该处，避免死循环
-              const skip = block.textContent.indexOf(m[0])
-              if (skip < 0) return
-              const node = collectTextNodes(block)
-              const tmp = pointAt(node, skip)
-              if (!tmp) return
-              // 用零宽标记临时替换不可行，直接返回避免卡死
-              return
-            }
-            const start = m.index
-            const innerStart = start + key.length + 3
-            const end = start + m[0].length
-            const closeRange = makeRange(block, end - 2, end)
-            if (closeRange) closeRange.deleteContents()
-            const openRange = makeRange(block, start, innerStart)
-            if (openRange) openRange.deleteContents()
-            // 删除分隔符后文本已前移：内部区间从 start（而非 innerStart）开始
-            const openLen = innerStart - start
-            const inner = makeRange(block, start, end - 2 - openLen)
-            if (!inner) return
-            const frag = inner.extractContents()
-            const span = document.createElement('span')
-            span.setAttribute('data-dsh-color', color)
-            span.setAttribute('data-dsh-color-key', key)
-            span.setAttribute('data-dsh-rich', '1')
-            span.style.color = color
-            const glow = glowFor(entryBrightness(key), color)
-            if (glow) span.style.textShadow = glow
-            span.appendChild(frag)
-            span.querySelectorAll('a, a *').forEach(el => {
-              try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
-            })
-            if (linkEmphasisEnabled()) applyLinkEmphasis(span)
-            inner.insertNode(span)
-          }
-        } catch (error) {
-          console.warn('[dsh-color-text] rich marker processing failed', error)
+      function hashString(input) {
+        let h = 0
+        for (let i = 0; i < input.length; i++) h = ((h << 5) - h + input.charCodeAt(i)) | 0
+        return (h >>> 0).toString(36)
+      }
+
+      function collectRichBlocks() {
+        const blocks = []
+        const roots = getContentRoots()
+        if (richState.previewRoot && richState.previewRoot.isConnected) roots.push(richState.previewRoot)
+        for (const root of roots) {
+          if (!root || !root.querySelectorAll) continue
+          if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
+          root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
         }
+        return blocks
+      }
+
+      function buildRichHighlights() {
+        if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight !== 'function') return
+        if (!richEnabled()) { clearRichHighlights(); return }
+        const linkEmphasis = linkEmphasisEnabled()
+        const dark = isDarkTheme()
+        const colorBuckets = new Map()
+        const linkBuckets = new Map()
+        let changed = richState.dirty
+        richState.dirty = false
+
+        const addLinkRanges = (block, range, color) => {
+          if (!linkEmphasis) return
+          block.querySelectorAll('a').forEach(a => {
+            const ar = document.createRange()
+            try { ar.selectNodeContents(a) } catch { return }
+            if (ar.compareBoundaryPoints(Range.END_TO_START, range) < 0) return
+            if (ar.compareBoundaryPoints(Range.START_TO_END, range) > 0) return
+            const mixed = 'color-mix(in srgb, ' + color + ' 70%, ' + (dark ? '#ffffff' : '#000000') + ')'
+            if (!linkBuckets.has(mixed)) linkBuckets.set(mixed, [])
+            linkBuckets.get(mixed).push(ar)
+          })
+        }
+
+        const pushEntry = (block, entry) => {
+          const color = effectiveColor(entry.key)
+          if (!color) return
+          const bucketKey = color + '|' + entryBrightness(entry.key)
+          if (!colorBuckets.has(bucketKey)) colorBuckets.set(bucketKey, { color, ranges: [] })
+          for (const range of entry.ranges) {
+            colorBuckets.get(bucketKey).ranges.push(range)
+            addLinkRanges(block, range, color)
+          }
+        }
+
+        for (const block of collectRichBlocks()) {
+          if (!block.isConnected) continue
+          if (block.closest('pre,code,script,style,textarea,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]')) continue
+          const text = block.textContent || ''
+          const cachedState = richState.cache.get(block)
+          const childCount = block.childNodes.length
+          if (!text.includes('[[')) {
+            if (!cachedState || cachedState.text !== text || cachedState.childCount !== childCount) {
+              richState.cache.set(block, { text, childCount, entries: [] })
+              changed = true
+            }
+            continue
+          }
+          if (cachedState && cachedState.text === text && cachedState.childCount === childCount) {
+            for (const entry of cachedState.entries) pushEntry(block, entry)
+            continue
+          }
+          const entries = []
+          MARK.lastIndex = 0
+          let m
+          while ((m = MARK.exec(text)) !== null) {
+            const key = m[1]
+            if (!effectiveColor(key)) continue
+            const start = m.index + key.length + 3
+            const end = m.index + m[0].length - 2
+            const range = richRange(block, start, end)
+            if (!range) continue
+            entries.push({ key, ranges: [range] })
+          }
+          richState.cache.set(block, { text, childCount, entries })
+          for (const entry of entries) pushEntry(block, entry)
+          changed = true
+        }
+
+        if (!changed) return
+        clearRichHighlights()
+        const style = ensureHighlightStyleEl()
+        const rules = []
+        let index = 0
+        for (const [bucketKey, bucket] of colorBuckets) {
+          const name = 'dsh-ct-' + hashString(bucketKey) + '-' + (index++)
+          richState.names.add(name)
+          CSS.highlights.set(name, new Highlight(...bucket.ranges))
+          rules.push('::highlight(' + name + '){color:' + bucket.color + ';}')
+        }
+        index = 0
+        for (const [mixed, ranges] of linkBuckets) {
+          const name = 'dsh-ct-link-' + (index++)
+          richState.names.add(name)
+          CSS.highlights.set(name, new Highlight(...ranges))
+          rules.push('::highlight(' + name + '){color:' + mixed + ';text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;}')
+        }
+        style.textContent = rules.join('\n')
+      }
+
+      function scheduleRichRebuild(delay) {
+        if (richState.timer) window.clearTimeout(richState.timer)
+        richState.dirty = true
+        richState.timer = window.setTimeout(() => {
+          richState.timer = 0
+          try { buildRichHighlights() } catch (error) { console.warn('[dsh-color-text] highlight rebuild failed', error) }
+        }, delay === undefined ? 180 : delay)
+      }
+
+      function disposeRichHighlights() {
+        if (richState.timer) { window.clearTimeout(richState.timer); richState.timer = 0 }
+        clearRichHighlights()
+        richState.cache = new WeakMap()
+        if (richState.styleEl && richState.styleEl.parentNode) richState.styleEl.parentNode.removeChild(richState.styleEl)
+        richState.styleEl = null
+        richState.previewRoot = null
       }
 
       function linkEmphasisEnabled() {
         return loadExperimental().linkEmphasis === true
-      }
-
-      function emphasizeLink(a, baseColor, dark) {
-        try {
-          const mixed = 'color-mix(in srgb, ' + baseColor + ' 70%, ' + (dark ? '#ffffff' : '#000000') + ')'
-          a.style.setProperty('color', mixed, 'important')
-          a.style.setProperty('text-decoration', 'underline', 'important')
-          a.style.setProperty('text-decoration-thickness', '2px', 'important')
-          a.style.setProperty('text-underline-offset', '3px', 'important')
-        } catch { /* 忽略 */ }
-      }
-
-      function applyLinkEmphasis(span) {
-        if (!span) return
-        const base = span.style.color
-        if (!base) return
-        const dark = isDarkTheme()
-        span.querySelectorAll('a').forEach(a => emphasizeLink(a, base, dark))
-        span.querySelectorAll('a *').forEach(el => {
-          try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
-        })
-      }
-
-      function applyLinkEmphasisToRoot(root) {
-        if (!root || !root.querySelectorAll) return
-        root.querySelectorAll('span[data-dsh-rich="1"]').forEach(span => {
-          applyLinkEmphasis(span)
-        })
-      }
-
-      function revertLinkEmphasis(root) {
-        if (!root || !root.querySelectorAll) return
-        root.querySelectorAll('span[data-dsh-rich="1"] a').forEach(a => {
-          try {
-            a.style.setProperty('color', 'inherit', 'important')
-            a.style.removeProperty('text-decoration-thickness')
-            a.style.removeProperty('text-underline-offset')
-            a.style.removeProperty('text-decoration')
-          } catch { /* 忽略 */ }
-        })
-        root.querySelectorAll('span[data-dsh-rich="1"] a *').forEach(el => {
-          try { el.style.setProperty('color', 'inherit', 'important') } catch { /* 忽略 */ }
-        })
-      }
-
-      function revertRichMarkers(root) {
-        if (!root || !root.querySelectorAll) return
-        const spans = Array.from(root.querySelectorAll('span[data-dsh-rich="1"]'))
-        for (const span of spans) {
-          if (!span.parentNode) continue
-          const key = span.getAttribute('data-dsh-color-key') || ''
-          const frag = document.createDocumentFragment()
-          frag.appendChild(document.createTextNode('[[' + key + ':'))
-          while (span.firstChild) frag.appendChild(span.firstChild)
-          frag.appendChild(document.createTextNode(']]'))
-          span.parentNode.replaceChild(frag, span)
-        }
-      }
-
-      const richTimers = new WeakMap()
-      const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
-      function scheduleRichBlocks(root) {
-        if (loadExperimental().richMarkers !== true) return
-        if (!root || !root.querySelectorAll) return
-        const blocks = []
-        if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
-        root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
-        for (const block of blocks) {
-          if (!block.isConnected) continue
-          if (!block.textContent.includes('[[')) continue
-          if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
-          const old = richTimers.get(block)
-          if (old) clearTimeout(old)
-          richTimers.set(block, setTimeout(() => {
-            richTimers.delete(block)
-            processRichBlock(block)
-          }, 260))
-        }
       }
 
       function walk(root) {
@@ -1057,10 +1103,8 @@
         if (!document.body) return
         try {
           syncActiveRecords()
-          for (const root of getContentRoots()) {
-            walk(root)
-            scheduleRichBlocks(root)
-          }
+          for (const root of getContentRoots()) walk(root)
+          scheduleRichRebuild()
         } catch (error) {
           console.warn('[dsh-color-text]', error)
         } finally {
@@ -1606,8 +1650,18 @@
           window.addEventListener('dsh-color-text:config', syncModel)
           window.addEventListener('dsh-color-text:palette', syncPalette)
           window.addEventListener('dsh-color-text:ball', syncBall)
+          const syncExperimental = () => {
+            const exp = loadExperimental()
+            setExpRich(exp.richMarkers === true)
+            setExpLink(exp.linkEmphasis === true)
+          }
+          const onConflict = () => notify(tr('配置已在别处修改，已重新读取', 'Configuration changed elsewhere; reloaded'), true)
+          window.addEventListener('dsh-color-text:experimental', syncExperimental)
+          window.addEventListener('dsh-color-text:conflict', onConflict)
           window.addEventListener('dsh-color-text:theme', syncTheme)
           return () => {
+            window.removeEventListener('dsh-color-text:experimental', syncExperimental)
+            window.removeEventListener('dsh-color-text:conflict', onConflict)
             window.removeEventListener('dsh-color-text:config', syncModel)
             window.removeEventListener('dsh-color-text:palette', syncPalette)
             window.removeEventListener('dsh-color-text:ball', syncBall)
@@ -1695,6 +1749,7 @@
           setModelCfg(cloneModelConfigFromGlobal())
         }
 
+        const sessionsRequestRef = React.useRef(0)
         const loadSessions = (force, includeAll) => {
           const all = includeAll === undefined ? showAllSessions : includeAll
           if (sessionsLoaded && !force && !all) return Promise.resolve(false)
@@ -1717,11 +1772,8 @@
         React.useEffect(() => { loadSessions(false) }, [])
 
         React.useEffect(() => {
-          const el = expPreviewRef.current
-          if (!el || !expRich) return
-          const blocks = el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote')
-          blocks.forEach(block => processRichBlock(block))
-          if (expLink) applyLinkEmphasisToRoot(el)
+          richState.previewRoot = expPreviewRef.current
+          if (expRich) scheduleRichRebuild(0)
         }, [expRich, expLink, tab])
 
         const relTime = ms => {
@@ -2760,13 +2812,11 @@
                   saveExperimental({ richMarkers: next })
                   setExpRich(next)
                   if (!next) {
-                    revertRichMarkers(expPreviewRef.current)
-                    for (const root of getContentRoots()) revertRichMarkers(root)
+                    clearRichHighlights()
+                    richState.cache = new WeakMap()
                   } else {
-                    for (const root of getContentRoots()) {
-                      walk(root)
-                      scheduleRichBlocks(root)
-                    }
+                    for (const root of getContentRoots()) walk(root)
+                    scheduleRichRebuild(0)
                   }
                 },
               }),
@@ -2785,13 +2835,8 @@
                   const next = e.target.checked
                   saveExperimental({ linkEmphasis: next })
                   setExpLink(next)
-                  if (next) {
-                    applyLinkEmphasisToRoot(expPreviewRef.current)
-                    for (const root of getContentRoots()) applyLinkEmphasisToRoot(root)
-                  } else {
-                    revertLinkEmphasis(expPreviewRef.current)
-                    for (const root of getContentRoots()) revertLinkEmphasis(root)
-                  }
+                  richState.dirty = true
+                  scheduleRichRebuild(0)
                 },
               }),
               h('span', null,
@@ -2870,17 +2915,40 @@
           }
         }, [])
 
+        const dialogRef = React.useRef(null)
+        const restoreFocusRef = React.useRef(null)
         React.useEffect(() => {
           if (!open) return undefined
+          restoreFocusRef.current = document.activeElement
+          const dialog = dialogRef.current
+          if (dialog && typeof dialog.focus === 'function') {
+            setTimeout(() => { try { dialog.focus() } catch { /* 忽略 */ } }, 0)
+          }
           const onKey = e => {
             if (e.key === 'Escape' && !e.defaultPrevented) {
               e.preventDefault()
               if (e.stopImmediatePropagation) e.stopImmediatePropagation()
               setOpen(false)
+              return
             }
+            if (e.key !== 'Tab' || !dialog) return
+            const focusables = Array.from(dialog.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+              .filter(el => !el.disabled && el.offsetParent !== null)
+            if (focusables.length === 0) return
+            const first = focusables[0]
+            const last = focusables[focusables.length - 1]
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
           }
           document.addEventListener('keydown', onKey)
-          return () => document.removeEventListener('keydown', onKey)
+          return () => {
+            document.removeEventListener('keydown', onKey)
+            const target = restoreFocusRef.current
+            if (target && typeof target.focus === 'function') {
+              try { target.focus() } catch { /* 忽略 */ }
+            }
+            restoreFocusRef.current = null
+          }
         }, [open])
 
         if (!open) return null
@@ -2902,6 +2970,8 @@
             'data-dsh-ct-window': '',
             role: 'dialog',
             'aria-modal': 'true',
+            tabIndex: -1,
+            ref: dialogRef,
             onClick: e => e.stopPropagation(),
             style: {
               width: 'min(920px, 92vw)', height: 'min(660px, 88vh)',
@@ -3012,21 +3082,31 @@
         const activeKey = selected && hasOwn(state.palette, selected) ? selected : (keys[0] || null)
         const activeEntry = activeKey ? state.palette[activeKey] : null
 
-        const toggleSessionGroupQuick = group => {
-          if (!activeSessionId) return
-          const has = (group.targets || []).includes(activeSessionId)
-          const nextGroups = (userConfig.groups || []).map(g => {
-            if (g.id !== group.id) return g
-            return Object.assign({}, g, {
-              targets: has ? g.targets.filter(t => t !== activeSessionId) : g.targets.concat([activeSessionId]),
+        const toggleSessionGroupQuick = async group => {
+          const sessionId = detectActiveSessionId() || activeSessionId
+          if (!sessionId) {
+            try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
+            return
+          }
+          const has = (group.targets || []).includes(sessionId)
+          const targets = has ? group.targets.filter(t => t !== sessionId) : group.targets.concat([sessionId])
+          try {
+            const res = await fetch(HOST_CONFIG_URL, {
+              method: 'PUT',
+              headers: Object.assign({ 'content-type': 'application/json' }, HOST_HEADERS),
+              body: JSON.stringify({ scope: 'group-targets', groupId: group.id, targets, baseRev: hostRev }),
             })
-          })
-          pushModelToHost({
-            enabled: userConfig.enabled !== false,
-            ignoreSubagents: userConfig.ignoreSubagents !== false,
-            promptLang: userConfig.promptLang,
-            groups: nextGroups,
-          })
+            if (res.ok) {
+              const data = await res.json()
+              if (data.config && Number.isInteger(data.config.rev)) hostRev = data.config.rev
+              applyHostPayload(data, { updatePalette: false, updateModel: true, emitModelEvent: true })
+              return
+            }
+            if (res.status === 409) {
+              await fetchHostConfig()
+              try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
+            }
+          } catch { /* 忽略 */ }
         }
 
         const toggleMasterEnabled = nextEnabled => {
@@ -3238,6 +3318,13 @@
           if (!document.body || observer) return
           observer = new MutationObserver((records) => {
             const roots = getContentRoots()
+            for (const rec of records) {
+              if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3) {
+                if (rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 && nodeRecords.has(rec.target)) {
+                  externallyCleared.add(rec.target)
+                }
+              }
+            }
             let relevant = false
             for (const rec of records) {
               const t = rec.target
@@ -3275,7 +3362,7 @@
             }
             if (relevant) schedule()
           })
-          observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true })
 
           // 监听宿主深/浅色主题切换，实时重算对话文字对比度与 UI 表面色
           let lastDark = isDarkTheme()
@@ -3284,6 +3371,7 @@
             if (nowDark !== lastDark) {
               lastDark = nowDark
               refreshAllColors()
+              if (richEnabled()) { richState.dirty = true; scheduleRichRebuild(0) }
             }
             try { window.dispatchEvent(new Event('dsh-color-text:theme')) } catch { /* 忽略 */ }
           }
@@ -3369,6 +3457,7 @@
             observer.disconnect()
             observer = null
           }
+          disposeRichHighlights()
           destroyAllPanels()
           unwrapAllRecords()
           try { disposePreview && disposePreview() } catch { /* preview gone */ }

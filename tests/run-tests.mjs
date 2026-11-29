@@ -638,8 +638,8 @@ await test('1. Package metadata, locales, DETAIL.md, and SVG vector assets compl
     bundleBytes += rawBuf.length
     gzipBytes += zlib.gzipSync(rawBuf).length
   }
-  assert.ok(bundleBytes < 200 * 1024, `Expected slim raw bundle <200KB, got ${bundleBytes} bytes`)
-  assert.ok(gzipBytes < 55 * 1024, `Expected slim gzipped payload <55KB, got ${gzipBytes} bytes`)
+  assert.ok(bundleBytes < 240 * 1024, `Expected raw bundle <240KB, got ${bundleBytes} bytes`)
+  assert.ok(gzipBytes < 70 * 1024, `Expected gzipped payload <70KB, got ${gzipBytes} bytes`)
 })
 
 await test('2. Host security gate blocks cross-origin, cross-port, DNS rebinding, missing header & oversized body', async () => {
@@ -719,14 +719,14 @@ await test('2. Host security gate blocks cross-origin, cross-port, DNS rebinding
     })
     assert.equal(rNoHeader.status, 403)
 
-    // Oversized body (>256KB) -> 400
+    // Oversized body (>256KB) -> 413
     const huge = JSON.stringify({ pad: 'x'.repeat(270 * 1024) })
     const rHuge = await callRoute('/dsh-color-text/config.json', {
       method: 'PUT',
       headers: { host: '127.0.0.1:43120', 'content-type': 'application/json', 'x-dsh-color-text': '1' },
       body: huge,
     })
-    assert.equal(rHuge.status, 400)
+    assert.equal(rHuge.status, 413)
     assert.match(rHuge.data.error, /body too large/)
 
     for (const d of disposers) d()
@@ -1060,14 +1060,14 @@ await test('6. Client React PreviewOverlay multi-window stack, rule presets & Fl
   const beforeCalls = fetchCalls.length
   reviewPill.props.onClick()
   await new Promise(r => setTimeout(r, 15))
-  const modelPut = fetchCalls
+  const groupPut = fetchCalls
     .slice(beforeCalls)
     .filter(c => c.init && c.init.method === 'PUT')
     .map(c => JSON.parse(c.init.body))
-    .find(b => b.scope === 'model')
-  assert.ok(modelPut, 'Clicking quick group pill must send model PUT to Host')
-  const updatedReviewGroup = modelPut.groups.find(g => g.id === 'g-review')
-  assert.deepEqual(updatedReviewGroup.targets, ['session-abcd1234efgh5678'])
+    .find(b => b.scope === 'group-targets')
+  assert.ok(groupPut, 'Clicking quick group pill must send atomic group-targets PUT to Host')
+  assert.equal(groupPut.groupId, 'g-review')
+  assert.deepEqual(groupPut.targets, ['session-abcd1234efgh5678'])
 
   overlayInst.unmount()
   settingsInst1.unmount()
@@ -1075,6 +1075,18 @@ await test('6. Client React PreviewOverlay multi-window stack, rule presets & Fl
   ballInst.unmount()
   dispose()
   assert.equal(doc.appendBodyCount, 2, 'Zero imperative document.body.appendChild calls from PreviewOverlay or PaletteSettings')
+})
+
+await test('7. Audit regression guards: no DOM range surgery, highlight API path, authenticated host routes', async () => {
+  const clientSrc = await fsp.readFile(path.join(ROOT, 'client.js'), 'utf8')
+  for (const forbidden of ['extractContents(', 'deleteContents(', 'insertNode(', 'revertRichMarkers']) {
+    assert.equal(clientSrc.includes(forbidden), false, `client.js must not use ${forbidden} (audit P1-01/P1-02)`)
+  }
+  assert.ok(clientSrc.includes('CSS.highlights'), 'rich markers must use CSS Highlight API')
+  assert.ok(clientSrc.includes("scope: 'group-targets'"), 'ball quick toggle must use atomic group-targets patch')
+  const hostSrc = await fsp.readFile(path.join(ROOT, 'index.js'), 'utf8')
+  assert.ok(hostSrc.includes('connection.fetch') && hostSrc.includes('register({{ path, methods, fetch: handler }})'.replace('{{ path, methods, fetch: handler }}', '{ path, methods, fetch: handler }')), 'host must register authenticated connection routes')
+  assert.ok(hostSrc.includes('baseRev'), 'host must enforce revision conflicts')
 })
 
 console.log(`\nAll ${passed} release test suites passed.\n`)

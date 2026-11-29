@@ -34,3 +34,6 @@ npm test
 ## 许可证
 
 MIT
+
+
+> 实验功能「兼容 Markdown/LaTeX」使用 CSS Highlight API 上色，不改写消息 DOM；跨格式标记不支持柔光。

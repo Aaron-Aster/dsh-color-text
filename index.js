@@ -15,7 +15,7 @@ import os from 'node:os'
 import { performance } from 'node:perf_hooks'
 
 export const name = 'dsh-color-text'
-export const inject = ['webServer']
+export const inject = ['connection']
 
 const SECTION_NAME = 'dsh-color-text/model-usage'
 const VARIABLE_NAME = 'dsh_color_usage'
@@ -157,6 +157,8 @@ function sanitize(input) {
     ignoreSubagents: src.ignoreSubagents !== false,
     autoLightContrast: src.autoLightContrast !== false,
     promptLang: sanitizePromptLang(src.promptLang),
+    paletteInitialized: src.paletteInitialized === true,
+    rev: Number.isInteger(src.rev) && src.rev >= 0 ? src.rev : 0,
     palette: sanitizePalette(src.palette),
     groups: sanitizeGroups(src),
   }
@@ -164,27 +166,46 @@ function sanitize(input) {
 
 function applyPatch(prev, body) {
   const src = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+  const meta = { paletteInitialized: true, rev: (prev.rev || 0) + 1 }
   if (src.scope === 'palette') {
-    return {
+    return Object.assign({
       enabled: prev.enabled,
       ignoreSubagents: prev.ignoreSubagents,
       autoLightContrast: typeof src.autoLightContrast === 'boolean' ? src.autoLightContrast : prev.autoLightContrast,
       promptLang: prev.promptLang,
       palette: sanitizePalette(src.palette),
       groups: prev.groups,
-    }
+    }, meta)
   }
   if (src.scope === 'model') {
-    return {
+    return Object.assign({
       enabled: typeof src.enabled === 'boolean' ? src.enabled : prev.enabled,
       ignoreSubagents: typeof src.ignoreSubagents === 'boolean' ? src.ignoreSubagents : prev.ignoreSubagents,
       autoLightContrast: prev.autoLightContrast,
       promptLang: src.promptLang !== undefined ? sanitizePromptLang(src.promptLang) : prev.promptLang,
       palette: prev.palette,
       groups: sanitizeGroups(src),
-    }
+    }, meta)
   }
-  return sanitize(src)
+  if (src.scope === 'group-targets' && typeof src.groupId === 'string' && Array.isArray(src.targets)) {
+    const groups = (prev.groups || []).map(g => {
+      if (g.id !== src.groupId) return g
+      const targets = src.targets.filter(t => typeof t === 'string' && (t === 'default' || /^session-[A-Za-z0-9_-]{8,80}$/.test(t)))
+      return Object.assign({}, g, { targets: Array.from(new Set(targets)) })
+    })
+    return Object.assign({
+      enabled: prev.enabled,
+      ignoreSubagents: prev.ignoreSubagents,
+      autoLightContrast: prev.autoLightContrast,
+      promptLang: prev.promptLang,
+      palette: prev.palette,
+      groups,
+    }, meta)
+  }
+  const next = sanitize(src)
+  next.paletteInitialized = true
+  next.rev = (prev.rev || 0) + 1
+  return next
 }
 
 function buildGroupText(cfg, groups) {
@@ -312,8 +333,8 @@ async function writeFileAtomic(target, text) {
 
 const SESSION_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const TITLE_LINE_RE = /"type"\s*:\s*"session\/title"[^\n]*?"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g
-let sessionsCache = null
-let sessionsCacheAt = 0
+const sessionsCaches = new Map()
+const sessionsInFlight = new Map()
 let cacheWriteChain = Promise.resolve()
 
 function extractLatestTitleInText(text) {
@@ -413,8 +434,11 @@ async function listSessions(ctx, options = {}) {
   const liveMap = await collectLiveSessions(ctx)
 
   let diskList = null
-  if (sessionsCache && sessionsCache.key === cacheKey && now - sessionsCacheAt < 15_000) {
-    diskList = sessionsCache.list
+  const cachedEntry = sessionsCaches.get(cacheKey)
+  if (cachedEntry && now - cachedEntry.at < 15_000) {
+    diskList = cachedEntry.list
+  } else if (sessionsInFlight.has(cacheKey)) {
+    diskList = await sessionsInFlight.get(cacheKey)
   } else {
     const sessionsRoot = path.join(homeDir(), 'sessions')
     const logs = new Map()
@@ -463,7 +487,9 @@ async function listSessions(ctx, options = {}) {
 
     diskList = []
     let lastYield = performance.now()
-    for (const id of candidates) {
+    let newScanBudget = 40
+    const cappedCandidates = candidates.slice(0, 500)
+    for (const id of cappedCandidates) {
       const uuid = id.replace(/^session-/, '')
       const info = logs.get(uuid)
       if (!info) continue
@@ -480,7 +506,8 @@ async function listSessions(ctx, options = {}) {
         }
       } else if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size && typeof cached.title === 'string') {
         title = cached.title
-      } else {
+      } else if (newScanBudget > 0) {
+        newScanBudget--
         if (performance.now() - lastYield > 12) {
           await new Promise(r => setImmediate(r))
           lastYield = performance.now()
@@ -490,6 +517,9 @@ async function listSessions(ctx, options = {}) {
         } catch { title = '' }
         nextCache[uuid] = { mtimeMs: info.mtimeMs, size: info.size, title }
         cacheDirty = true
+      } else {
+        // 单次请求的新增标题解析有预算上限，剩余条目等下次请求或缓存命中再补
+        title = ''
       }
 
       diskList.push({
@@ -508,15 +538,15 @@ async function listSessions(ctx, options = {}) {
         .catch(() => {})
     }
 
-    sessionsCache = { key: cacheKey, list: diskList, indexedSet: indexed, archivedSet: archived }
-    sessionsCacheAt = Date.now()
+    sessionsCaches.set(cacheKey, { list: diskList, indexedSet: indexed, archivedSet: archived, at: Date.now() })
   }
 
   const byId = new Map()
   for (const s of diskList) byId.set(s.id, Object.assign({}, s))
 
-  const indexedSet = (sessionsCache && sessionsCache.indexedSet) || new Set()
-  const archivedSet = (sessionsCache && sessionsCache.archivedSet) || new Set()
+  const cacheEntry = sessionsCaches.get(cacheKey) || {}
+  const indexedSet = cacheEntry.indexedSet || new Set()
+  const archivedSet = cacheEntry.archivedSet || new Set()
 
   for (const [id, live] of liveMap.entries()) {
     if (live.isSubagent && !includeAll) continue
@@ -691,49 +721,92 @@ export function apply(ctx) {
   }
 
   const routeDisposers = []
-  const registerRoute = route => {
+  const registerFetchRoute = (path, methods, handler) => {
+    const connection = ctx.connection && ctx.connection.fetch
+    if (connection && typeof connection.register === 'function') {
+      try {
+        const dispose = connection.register({ path, methods, fetch: handler })
+        if (typeof dispose === 'function') routeDisposers.push(dispose)
+        return true
+      } catch (error) {
+        console.warn('[dsh-color-text] 注册认证路由失败：', error && error.message)
+        return false
+      }
+    }
+    // 旧宿主没有 Connection 认证路由：退回 webServer，并保留来源校验
+    if (!ctx.webServer || typeof ctx.webServer.register !== 'function') return false
     try {
-      const dispose = ctx.webServer.register(route)
+      const dispose = ctx.webServer.register({
+        kind: 'exact',
+        path,
+        handler: async (req, res) => {
+          const method = (req.method || 'GET').toUpperCase()
+          if (!methods.includes(method)) {
+            json(res, 405, { ok: false, error: 'method not allowed' }, { allow: methods.join(', ') })
+            return
+          }
+          const gate = verifyRequestSecurity(req, ctx, method === 'PUT')
+          if (!gate.ok) {
+            json(res, gate.status, { ok: false, error: gate.error })
+            return
+          }
+          try {
+            let body
+            if (method === 'PUT') {
+              try { body = await readBody(req) } catch { json(res, 413, { ok: false, error: 'body too large' }); return }
+            }
+            const url = 'http://' + ((req.headers && req.headers.host) || '127.0.0.1') + (req.url || path)
+            const request = new Request(url, {
+              method,
+              headers: Object.assign({}, req.headers || {}),
+              body: method === 'PUT' ? body : undefined,
+            })
+            const response = await handler(request)
+            res.statusCode = response.status
+            response.headers.forEach((value, key) => res.setHeader(key, value))
+            res.end(await response.text())
+          } catch (error) {
+            json(res, 500, { ok: false, error: String((error && error.message) || error) })
+          }
+        },
+      })
       if (typeof dispose === 'function') routeDisposers.push(dispose)
+      return true
     } catch (error) {
       console.warn('[dsh-color-text] 注册路由失败：', error && error.message)
+      return false
     }
   }
 
-  registerRoute({
-    kind: 'exact',
-    path: ROUTE_CONFIG,
-    handler: async (req, res) => {
-      const method = (req.method || 'GET').toUpperCase()
-      const isMutation = method === 'PUT'
-      if (method !== 'GET' && method !== 'PUT') {
-        json(res, 405, { ok: false, error: 'method not allowed' }, { allow: 'GET, PUT' })
-        return
+  const jsonResponse = (status, payload, extraHeaders) => new Response(JSON.stringify(payload), {
+    status,
+    headers: Object.assign({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, extraHeaders || {}),
+  })
+
+  registerFetchRoute(ROUTE_CONFIG, ['GET', 'PUT'], async request => {
+    const method = request.method.toUpperCase()
+    try {
+      await readyPromise
+      if (method === 'GET') {
+        const url = new URL(request.url)
+        const gid = url.searchParams.get('group') || ''
+        const group = gid ? (current.groups.find(g => g.id === gid) || null) : null
+        const prompt = group ? buildGroupText(current, [group]) : buildGroupText(current, pickGroups(current, null))
+        return jsonResponse(200, { ok: true, config: current, prompt })
       }
-      const gate = verifyRequestSecurity(req, ctx, isMutation)
-      if (!gate.ok) {
-        json(res, gate.status, { ok: false, error: gate.error })
-        return
-      }
-
-      const bodyPromise = isMutation ? readBody(req) : null
-      if (bodyPromise) bodyPromise.catch(() => {})
-
-      try {
-        await readyPromise
-        if (method === 'GET') {
-          const m = /[?&]group=([A-Za-z0-9_-]+)/.exec(req.url || '')
-          const gid = m ? m[1] : ''
-          const group = gid ? (current.groups.find(g => g.id === gid) || null) : null
-          const prompt = group
-            ? buildGroupText(current, [group])
-            : buildGroupText(current, pickGroups(current, null))
-          json(res, 200, { ok: true, config: current, prompt })
-          return
-        }
-
-        const parsedBody = JSON.parse(await bodyPromise)
+      if (method === 'PUT') {
+        const contentType = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+        if (contentType !== 'application/json') return jsonResponse(415, { ok: false, error: 'content type must be application/json' })
+        const raw = await request.text()
+        if (raw.length > MAX_BODY) return jsonResponse(413, { ok: false, error: 'body too large' })
+        let parsedBody
+        try { parsedBody = JSON.parse(raw) } catch { return jsonResponse(400, { ok: false, error: 'invalid JSON body' }) }
+        let conflict = false
         const writeTask = configWriteChain.then(async () => {
+          if (Number.isInteger(parsedBody.baseRev) && parsedBody.baseRev !== (current.rev || 0)) {
+            conflict = true
+            return current
+          }
           const next = applyPatch(current, parsedBody)
           await writeFileAtomic(configPath(), JSON.stringify(next, null, 2))
           current = next
@@ -741,39 +814,25 @@ export function apply(ctx) {
         })
         configWriteChain = writeTask.catch(() => {})
         const saved = await writeTask
-        json(res, 200, {
-          ok: true,
-          config: saved,
-          prompt: buildGroupText(saved, pickGroups(saved, null)),
-        })
-      } catch (error) {
-        json(res, 400, { ok: false, error: String((error && error.message) || error) })
+        if (conflict) {
+          return jsonResponse(409, { ok: false, error: 'revision conflict', config: current, prompt: buildGroupText(current, pickGroups(current, null)) })
+        }
+        return jsonResponse(200, { ok: true, config: saved, prompt: buildGroupText(saved, pickGroups(saved, null)) })
       }
-    },
+      return jsonResponse(405, { ok: false, error: 'method not allowed' }, { allow: 'GET, PUT' })
+    } catch (error) {
+      return jsonResponse(400, { ok: false, error: String((error && error.message) || error) })
+    }
   })
 
-  registerRoute({
-    kind: 'exact',
-    path: ROUTE_SESSIONS,
-    handler: async (req, res) => {
-      const method = (req.method || 'GET').toUpperCase()
-      if (method !== 'GET') {
-        json(res, 405, { ok: false, error: 'method not allowed' }, { allow: 'GET' })
-        return
-      }
-      const gate = verifyRequestSecurity(req, ctx, false)
-      if (!gate.ok) {
-        json(res, gate.status, { ok: false, error: gate.error })
-        return
-      }
-      try {
-        const includeAll = /(?:\?|&)all=1(?:&|$)/.test(req.url || '')
-        const sessions = await listSessions(ctx, { includeAll })
-        json(res, 200, { ok: true, sessions })
-      } catch (error) {
-        json(res, 500, { ok: false, error: String((error && error.message) || error) })
-      }
-    },
+  registerFetchRoute(ROUTE_SESSIONS, ['GET'], async request => {
+    try {
+      const includeAll = new URL(request.url).searchParams.get('all') === '1'
+      const sessions = await listSessions(ctx, { includeAll })
+      return jsonResponse(200, { ok: true, sessions })
+    } catch (error) {
+      return jsonResponse(500, { ok: false, error: String((error && error.message) || error) })
+    }
   })
 
   ctx.effect(() => () => {
