@@ -166,9 +166,10 @@ function sanitize(input) {
 
 function applyPatch(prev, body) {
   const src = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
-  const meta = { paletteInitialized: true, rev: (prev.rev || 0) + 1 }
+  const meta = { paletteInitialized: prev.paletteInitialized === true, rev: (prev.rev || 0) + 1 }
   if (src.scope === 'palette') {
     return Object.assign({
+      paletteInitialized: true,
       enabled: prev.enabled,
       ignoreSubagents: prev.ignoreSubagents,
       autoLightContrast: typeof src.autoLightContrast === 'boolean' ? src.autoLightContrast : prev.autoLightContrast,
@@ -187,11 +188,13 @@ function applyPatch(prev, body) {
       groups: sanitizeGroups(src),
     }, meta)
   }
-  if (src.scope === 'group-targets' && typeof src.groupId === 'string' && Array.isArray(src.targets)) {
+  if (src.scope === 'group-targets') {
+    if (typeof src.groupId !== 'string' || !Array.isArray(src.targets)) throw new Error('invalid group-targets patch')
+    if (!(prev.groups || []).some(g => g.id === src.groupId)) throw new Error('unknown group')
     const groups = (prev.groups || []).map(g => {
       if (g.id !== src.groupId) return g
-      const targets = src.targets.filter(t => typeof t === 'string' && (t === 'default' || /^session-[A-Za-z0-9_-]{8,80}$/.test(t)))
-      return Object.assign({}, g, { targets: Array.from(new Set(targets)) })
+      const targets = Array.from(new Set(src.targets.filter(t => typeof t === 'string' && /^session-[A-Za-z0-9_-]{8,80}$/.test(t)))).slice(0, MAX_TARGETS)
+      return Object.assign({}, g, { targets })
     })
     return Object.assign({
       enabled: prev.enabled,
@@ -202,10 +205,13 @@ function applyPatch(prev, body) {
       groups,
     }, meta)
   }
-  const next = sanitize(src)
-  next.paletteInitialized = true
-  next.rev = (prev.rev || 0) + 1
-  return next
+  if (!src.scope) {
+    const next = sanitize(src)
+    next.paletteInitialized = true
+    next.rev = (prev.rev || 0) + 1
+    return next
+  }
+  throw new Error('unknown patch scope')
 }
 
 function buildGroupText(cfg, groups) {

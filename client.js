@@ -1110,10 +1110,13 @@
           if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
           const old = richDomTimers.get(block)
           if (old) window.clearTimeout(old)
-          richDomTimers.set(block, window.setTimeout(() => {
+          const timer = window.setTimeout(() => {
+            richTimers.delete(timer)
             richDomTimers.delete(block)
             processRichBlockDom(block)
-          }, 260))
+          }, 260)
+          richDomTimers.set(block, timer)
+          richTimers.add(timer)
         }
       }
 
@@ -1121,6 +1124,8 @@
       const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
       const externallyCleared = new WeakSet()
       const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, sheet: null, previewRoot: null, dirty: true }
+      const richPreviewRoots = new Set()
+      const richTimers = new Set()
       const HIGHLIGHT_STYLE_ID = 'dsh-ct-highlight-styles'
 
       function richMode() {
@@ -1190,9 +1195,9 @@
         return last ? { node: last, offset: last.nodeValue.length } : null
       }
 
-      function richRange(block, start, end) {
+      function richRange(block, start, end, precomputedNodes) {
         if (end <= start) return null
-        const nodes = richTextNodes(block)
+        const nodes = precomputedNodes || richTextNodes(block)
         const a = richPointAt(nodes, start)
         const b = richPointAt(nodes, end)
         if (!a || !b) return null
@@ -1206,7 +1211,9 @@
 
       function lightenHex(hex, dark) {
         try {
-          const raw = String(hex).replace('#', '')
+          let raw = String(hex).replace('#', '')
+          if (raw.length === 4) raw = raw.slice(0, 3)
+          if (raw.length === 8) raw = raw.slice(0, 6)
           const full = raw.length === 3 ? raw.split('').map(c => c + c).join('') : raw.slice(0, 6)
           const num = parseInt(full, 16)
           const r = (num >> 16) & 255, g = (num >> 8) & 255, b = num & 255
@@ -1264,10 +1271,15 @@
             const aStart = offsets.get(first)
             const aEnd = offsets.get(last) + last.nodeValue.length
             if (aEnd <= start || aStart >= end) return
+            const from = Math.max(aStart, start)
+            const to = Math.min(aEnd, end)
+            const rangeStart = richPointAt(nodes, from)
+            const rangeEnd = richPointAt(nodes, to)
+            if (!rangeStart || !rangeEnd) return
             const ar = document.createRange()
             try {
-              ar.setStart(first, 0)
-              ar.setEnd(last, last.nodeValue.length)
+              ar.setStart(rangeStart.node, rangeStart.offset)
+              ar.setEnd(rangeEnd.node, rangeEnd.offset)
             } catch { return }
             const tint = lightenHex(color, dark)
             if (!linkBuckets.has(tint)) linkBuckets.set(tint, [])
@@ -1293,17 +1305,20 @@
         for (const block of collectRichBlocks()) {
           if (!block.isConnected) continue
           if (block.closest('pre,code,script,style,textarea,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]')) continue
-          const text = block.textContent || ''
+          const textNodesForBlock = richTextNodes(block)
+          const text = textNodesForBlock.map(n => n.nodeValue).join('')
           const cachedState = richState.cache.get(block)
           const childCount = block.childNodes.length
+          const kids = Array.from(block.childNodes)
+          const sameKids = cachedState && Array.isArray(cachedState.kids) && cachedState.kids.length === kids.length && cachedState.kids.every((n, i) => n === kids[i])
           if (!text.includes('[[')) {
             if (!cachedState || cachedState.text !== text || cachedState.childCount !== childCount) {
-              richState.cache.set(block, { text, childCount, entries: [] })
+              richState.cache.set(block, { text, childCount, kids, entries: [] })
               changed = true
             }
             continue
           }
-          if (cachedState && cachedState.text === text && cachedState.childCount === childCount) {
+          if (cachedState && cachedState.text === text && cachedState.childCount === childCount && sameKids) {
             for (const entry of cachedState.entries) pushEntry(block, entry)
             continue
           }
@@ -1315,13 +1330,13 @@
             if (!effectiveColor(key)) continue
             const start = m.index + key.length + 3
             const end = m.index + m[0].length - 2
-            const range = richRange(block, start, end)
+            const range = richRange(block, start, end, textNodesForBlock)
             if (!range) continue
             const openRange = richRange(block, m.index, start)
             const closeRange = richRange(block, end, m.index + m[0].length)
             entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean), start, end })
           }
-          richState.cache.set(block, { text, childCount, entries })
+          richState.cache.set(block, { text, childCount, kids, entries })
           for (const entry of entries) pushEntry(block, entry)
           changed = true
         }
@@ -2076,8 +2091,12 @@
         React.useEffect(() => { loadSessions(false) }, [])
 
         React.useEffect(() => {
-          richState.previewRoot = expPreviewRef.current
           const el = expPreviewRef.current
+          richState.previewRoot = el
+          if (el) {
+            richPreviewRoots.add(el)
+            el.setAttribute('data-dsh-ct-preview-root', '1')
+          }
           if (!expRich) return
           if (expMode === 'dom') {
             const cfg = loadExperimental()
@@ -2088,6 +2107,9 @@
             if (expLink && el) applyLinkEmphasisDomRoot(el)
           } else {
             scheduleRichRebuild(0)
+          }
+          return () => {
+            if (el) { richPreviewRoots.delete(el); el.removeAttribute('data-dsh-ct-preview-root') }
           }
         }, [expRich, expLink, expMode, tab])
 
@@ -3134,8 +3156,7 @@
                       revertLinkEmphasisDom(root)
                     }
                     revertRichClones(document)
-                    const preview = expPreviewRef.current
-                    if (preview) {
+                    for (const preview of richPreviewRoots) {
                       revertRichMarkersDom(preview)
                       revertLinkEmphasisDom(preview)
                     }
@@ -3787,7 +3808,15 @@
             if (nowDark !== lastDark) {
               lastDark = nowDark
               refreshAllColors()
-              if (richEnabled()) { richState.dirty = true; scheduleRichRebuild(0) }
+              if (richEnabled()) {
+                richState.dirty = true
+                if (richMode() === 'dom') {
+                  revertRichClones(document)
+                  for (const root of getContentRoots()) scheduleRichBlocksDom(root)
+                } else {
+                  scheduleRichRebuild(0)
+                }
+              }
             }
             try { window.dispatchEvent(new Event('dsh-color-text:theme')) } catch { /* 忽略 */ }
           }
@@ -3806,6 +3835,11 @@
             } catch { /* 忽略 */ }
           }
 
+          try {
+            const raw = localStorage.getItem(EXPERIMENTAL_KEY)
+            const data = raw ? JSON.parse(raw) : null
+            if (!data || data.modeV !== EXPERIMENTAL_VERSION) saveExperimental({})
+          } catch { /* 忽略 */ }
           flush()
         }
 
@@ -3872,6 +3906,14 @@
           if (observer) {
             observer.disconnect()
             observer = null
+          }
+          try { revertRichClones(document) } catch { /* 忽略 */ }
+          for (const t of richTimers) { try { window.clearTimeout(t) } catch { /* 忽略 */ } }
+          richTimers.clear()
+          try { if (CSS.highlights) CSS.highlights.delete('dsh-ct-selftest') } catch { /* 忽略 */ }
+          if (richState.sheet) {
+            try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sh => sh !== richState.sheet) } catch { /* 忽略 */ }
+            richState.sheet = null
           }
           disposeRichHighlights()
           destroyAllPanels()
