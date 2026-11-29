@@ -1126,12 +1126,9 @@
       }
 
       function isStructureVisible(block) {
-        if (window.getComputedStyle(block).visibility !== 'visible') return false
-        for (let el = block; el; el = el.parentElement) {
-          const style = window.getComputedStyle(el)
-          if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true' ||
-              style.display === 'none' || style.contentVisibility === 'hidden' || style.opacity === '0') return false
-        }
+        if (block.closest('[hidden],[aria-hidden="true"]')) return false
+        const style = window.getComputedStyle(block)
+        if (style.visibility !== 'visible' || style.display === 'none' || style.contentVisibility === 'hidden' || style.opacity === '0') return false
         return true
       }
 
@@ -1193,32 +1190,47 @@
       }
 
       const richDomTimers = new WeakMap()
+      let structureRoots = new Set()
+      let structureTimer = 0
+
+      function runStructurePass() {
+        structureTimer = 0
+        const onlyDirty = structureDirtyBlocks.size > 0
+        for (const root of structureRoots) {
+          if (!root || !root.isConnected) continue
+          let blocks
+          if (onlyDirty) {
+            blocks = Array.from(structureDirtyBlocks).filter(b => b.isConnected && (root === b || root.contains(b)))
+          } else {
+            blocks = []
+            if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
+            root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
+          }
+          for (const block of blocks) {
+            if (block.closest('[data-dsh-rich-clone]')) continue
+            if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
+            processRichBlockDom(block)
+          }
+        }
+        structureDirtyBlocks.clear()
+        structureRoots = new Set()
+      }
+
       function scheduleRichBlocksDom(root) {
         if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
         if (!root || !root.querySelectorAll) return
-        const blocks = []
-        if (root.matches && root.matches(RICH_BLOCKS)) blocks.push(root)
-        root.querySelectorAll(RICH_BLOCKS).forEach(b => blocks.push(b))
-        for (const block of blocks) {
-          if (!block.isConnected) continue
-          if (!isRichLeaf(block) || block.closest('[data-dsh-rich-clone]')) { releaseBlockClone(block); continue }
-          if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
-          if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
-          const old = richDomTimers.get(block)
-          if (old) { window.clearTimeout(old); richTimers.delete(old) }
-          const timer = window.setTimeout(() => {
-            richTimers.delete(timer)
-            richDomTimers.delete(block)
-            processRichBlockDom(block)
-          }, 260)
-          richDomTimers.set(block, timer)
-          richTimers.add(timer)
-        }
+        if (root.querySelector('[data-streaming="true"],[aria-busy="true"]')) return
+        structureRoots.add(root)
+        if (structureTimer) return
+        structureTimer = window.setTimeout(runStructurePass, 220)
+        richTimers.add(structureTimer)
       }
 
 
       const RICH_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote'
       const externallyCleared = new WeakSet()
+      const richDirtyBlocks = new Set()
+      const structureDirtyBlocks = new Set()
       const richState = { timer: 0, cache: new WeakMap(), names: new Set(), styleEl: null, sheet: null, dirty: true }
       const richPreviewRoots = new Set()
       const richTimers = new Set()
@@ -1415,8 +1427,8 @@
             }
             continue
           }
-          const sameTextNodes = cachedState && Array.isArray(cachedState.textNodes) && cachedState.textNodes.length === textNodesForBlock.length && cachedState.textNodes.every((n, i) => n === textNodesForBlock[i])
-          if (cachedState && cachedState.text === text && sameTextNodes) {
+          const reuse = cachedState && !richDirtyBlocks.has(block) && cachedState.text === text
+          if (reuse) {
             for (const entry of cachedState.entries) pushEntry(block, entry)
             continue
           }
@@ -1439,6 +1451,7 @@
         }
 
         if (!changed) return
+        richDirtyBlocks.clear()
         clearRichHighlights()
         const style = ensureHighlightStyleEl()
         const rules = []
@@ -3905,12 +3918,14 @@
               if (rec.type === 'childList' && rec.target) {
                 const host = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement
                 const blk = host && host.closest ? host.closest(RICH_BLOCKS) : null
-                if (blk) richState.cache.delete(blk)
+                if (blk) { richState.cache.delete(blk); richDirtyBlocks.add(blk); structureDirtyBlocks.add(blk) }
               }
               if (rec.type === 'characterData' && rec.target && rec.target.nodeType === 3) {
                 if (rec.target.nodeValue === '' && rec.oldValue && rec.oldValue.length > 0 && nodeRecords.has(rec.target)) {
                   externallyCleared.add(rec.target)
                 }
+                const dataBlk = rec.target.parentElement && rec.target.parentElement.closest ? rec.target.parentElement.closest(RICH_BLOCKS) : null
+                if (dataBlk) structureDirtyBlocks.add(dataBlk)
               }
             }
             let relevant = structureCache.size > 0 && records.some(rec => rec.removedNodes && rec.removedNodes.length)
