@@ -59,7 +59,7 @@
       const NAME_RE = /^[a-zA-Z0-9_\-\u3400-\u9fff]{1,16}$/
       const SESSION_ID_EXTRACT_RE = /\b(session-[A-Za-z0-9_-]{8,80})\b/
       const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
-      const MARK = /\[\[(#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|[a-zA-Z0-9_\-\u3400-\u9fff]{1,16}):((?:(?!\[\[|\]\])[^\n]){1,400}?)\]\]/g
+      const MARK = /\[\[(#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|[a-zA-Z0-9_\-\u3400-\u9fff]{1,16}):((?:(?!\[\[)[^\n]){1,400}?)\]\](?!\])/g
       const SKIP_SELECTOR = [
         'pre', 'code', 'script', 'style', 'textarea', 'input', 'kbd', 'samp',
         'svg', 'math', 'noscript', 'title', 'option',
@@ -974,7 +974,7 @@
       }
 
       // ---- DOM 结构模式（可选）：会移动 React 节点，默认关闭 ----
-      const RICH_MARK = /\[\[([#a-zA-Z0-9_\-\u4e00-\u9fa5]{1,16}):((?:(?!\[\[|\]\])[^\n]){1,400}?)\]\]/g
+      const RICH_MARK = /\[\[([#a-zA-Z0-9_\-\u3400-\u9fff]{1,16}):((?:(?!\[\[)[^\n]){1,400}?)\]\](?!\])/g
 
       function collectTextNodesDom(block) {
         const nodes = []
