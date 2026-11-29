@@ -1026,6 +1026,7 @@
 
 
       const structureClones = new WeakMap()
+      const structureCache = new WeakMap()
       const structureOriginals = new Set()
 
       function revertRichClones(root) {
@@ -1050,12 +1051,11 @@
         if (!block.textContent.includes('[[')) return
         // 仅在流式结束后处理：宿主仍在流式时文本会频繁变化，先跳过
         if (block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) return
-        let clone = null
-        for (const [c, orig] of structureClones) { if (orig === block) { clone = c; break } }
-        if (clone && clone.textContent === block.textContent) return
-        if (clone) {
-          structureClones.delete(clone)
-          if (clone.parentNode) clone.parentNode.removeChild(clone)
+        const cached = structureCache.get(block)
+        if (cached && cached.text === block.textContent && cached.clone.isConnected) return
+        if (cached && cached.clone.parentNode) {
+          structureClones.delete(cached.clone)
+          cached.clone.parentNode.removeChild(cached.clone)
         }
         if (!block.parentNode) return
         const next = block.cloneNode(true)
@@ -1077,6 +1077,7 @@
         }
         next.style.removeProperty('visibility')
         structureClones.set(next, block)
+        structureCache.set(block, { text: block.textContent, clone: next })
         structureOriginals.add(block)
         block.setAttribute('data-dsh-rich-hidden', '1')
         block.setAttribute('aria-hidden', 'true')
@@ -2101,9 +2102,9 @@
           if (expMode === 'dom') {
             const cfg = loadExperimental()
             const blocks = el ? Array.from(el.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote')) : []
-            console.info('[dsh-color-text] dom 模式预览：rich=' + cfg.richMarkers + ' mode=' + cfg.richMode + ' blocks=' + blocks.length + ' withMark=' + blocks.filter(b => b.textContent.includes('[[')).length)
+            if (localStorage.getItem('dsh-color-text:debug') === '1') console.info('[dsh-color-text] dom 模式预览：rich=' + cfg.richMarkers + ' mode=' + cfg.richMode + ' blocks=' + blocks.length + ' withMark=' + blocks.filter(b => b.textContent.includes('[[')).length)
             if (el) blocks.forEach(b => processRichBlockDom(b))
-            console.info('[dsh-color-text] dom 模式包裹结果：wraps=' + (el ? el.querySelectorAll('span[data-dsh-rich="1"]').length : -1))
+            if (localStorage.getItem('dsh-color-text:debug') === '1') console.info('[dsh-color-text] dom 模式包裹结果：wraps=' + (el ? el.querySelectorAll('span[data-dsh-rich="1"]').length : -1))
             if (expLink && el) applyLinkEmphasisDomRoot(el)
           } else {
             scheduleRichRebuild(0)
