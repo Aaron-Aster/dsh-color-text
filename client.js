@@ -363,6 +363,7 @@
       let injectedPrompt = ''
       let hostPaletteLoaded = false
       let hostRev = 0
+      let paletteRetryPending = false
 
       function loadBallPref() {
         try {
@@ -432,6 +433,11 @@
           }
           const paletteSaved = Array.isArray(cfg.palette) && cfg.palette.length > 0
           if (cfg.paletteInitialized === true) hostPaletteLoaded = true
+          if (cfg.paletteInitialized === true && !paletteSaved) {
+            state.palette = {}
+            saveState()
+            paletteChanged = true
+          }
           if (paletteSaved || cfg.paletteInitialized === true) {
             const palette = createEmptyPalette()
             for (const item of cfg.palette) {
@@ -506,7 +512,10 @@
                   const conflict = await res.json()
                   if (conflict && conflict.config && Number.isInteger(conflict.config.rev)) {
                     hostRev = conflict.config.rev
-                    window.setTimeout(() => { pushPaletteToHost() }, 400)
+                    if (!paletteRetryPending) {
+                      paletteRetryPending = true
+                      window.setTimeout(() => { paletteRetryPending = false; pushPaletteToHost() }, 400)
+                    }
                   }
                 } catch { /* 忽略 */ }
                 try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
@@ -538,6 +547,10 @@
           })
           if (!res.ok) {
             if (res.status === 409) {
+              try {
+                const conflict = await res.json()
+                if (conflict && conflict.config && Number.isInteger(conflict.config.rev)) hostRev = conflict.config.rev
+              } catch { /* 忽略 */ }
               try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
             }
             return null
@@ -560,7 +573,8 @@
         if (richEnabled() && richMode() === 'dom') {
           revertRichClones(document)
           structureCache = new WeakMap()
-          for (const root of getContentRoots()) scheduleRichBlocksDom(root)
+          const roots = getContentRoots().concat(Array.from(richPreviewRoots))
+          for (const root of roots) scheduleRichBlocksDom(root)
         }
         pushPaletteToHost()
         try { window.dispatchEvent(new Event('dsh-color-text:palette')) } catch { /* 忽略 */ }
@@ -922,7 +936,7 @@
         let acc = 0
         for (const node of nodes) {
           const len = node.nodeValue.length
-          if (offset <= acc + len) return { node, offset: offset - acc }
+          if (offset < acc + len) return { node, offset: offset - acc }
           acc += len
         }
         const last = nodes[nodes.length - 1]
@@ -1042,27 +1056,31 @@
       const structureClones = new WeakMap()
       let structureCache = new WeakMap()
       const structureOriginals = new Set()
+      const structureOriginalAttrs = new WeakMap()
 
       function restoreStructureOriginal(original) {
         if (!original) return
-        const prevDisplay = original.dataset.dshRichPrevDisplay
-        const prevAria = original.dataset.dshRichPrevAriaHidden
-        if (prevDisplay !== undefined) {
-          if (prevDisplay) original.style.display = prevDisplay
+        const saved = structureOriginalAttrs.get(original)
+        if (saved) {
+          if (saved.display) original.style.setProperty('display', saved.display, saved.priority || '')
           else original.style.removeProperty('display')
-          delete original.dataset.dshRichPrevDisplay
+          if (saved.hasAria) original.setAttribute('aria-hidden', saved.aria)
+          else original.removeAttribute('aria-hidden')
         } else {
           original.style.removeProperty('display')
-        }
-        if (prevAria !== undefined) {
-          if (prevAria === '\u0000') original.removeAttribute('aria-hidden')
-          else original.setAttribute('aria-hidden', prevAria)
-          delete original.dataset.dshRichPrevAriaHidden
-        } else {
           original.removeAttribute('aria-hidden')
         }
         original.removeAttribute('data-dsh-rich-hidden')
+        delete original.dataset.dshRichPrevDisplay
+        delete original.dataset.dshRichPrevAriaHidden
         structureOriginals.delete(original)
+      }
+
+      function releaseBlockClone(block) {
+        const cached = structureCache.get(block)
+        if (cached && cached.clone.parentNode) cached.clone.parentNode.removeChild(cached.clone)
+        structureCache.delete(block)
+        restoreStructureOriginal(block)
       }
 
       function revertRichClones(root) {
@@ -1081,17 +1099,11 @@
         if (loadExperimental().richMarkers !== true || (loadExperimental().richMode || 'dom') !== 'dom') return
         if (!block || !block.isConnected) return
         if (block.hasAttribute && block.hasAttribute('data-dsh-rich-clone')) return
-        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return
-        if (block.querySelector && block.querySelector('button,input,textarea,select')) return
-        if (!block.textContent.includes('[[')) {
-          const stale = structureCache.get(block)
-          if (stale && stale.clone.parentNode) stale.clone.parentNode.removeChild(stale.clone)
-          structureCache.delete(block)
-          restoreStructureOriginal(block)
-          return
-        }
+        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) { releaseBlockClone(block); return }
+        if (block.querySelector && block.querySelector('button,input,textarea,select')) { releaseBlockClone(block); return }
+        if (!block.textContent.includes('[[')) { releaseBlockClone(block); return }
         // 仅在流式结束后处理：宿主仍在流式时文本会频繁变化，先跳过
-        if (block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) return
+        if (block.closest('[data-dsh-streaming="true"],[data-streaming="true"],[aria-busy="true"]')) { releaseBlockClone(block); return }
         const cached = structureCache.get(block)
         if (cached && cached.signature === block.innerHTML && cached.clone.isConnected) return
         if (cached && cached.clone.parentNode) {
@@ -1099,8 +1111,21 @@
           cached.clone.parentNode.removeChild(cached.clone)
         }
         if (!block.parentNode) return
+        if (!structureOriginalAttrs.has(block)) {
+          structureOriginalAttrs.set(block, {
+            display: block.style.getPropertyValue('display'),
+            priority: block.style.getPropertyPriority('display'),
+            hasAria: block.hasAttribute('aria-hidden'),
+            aria: block.getAttribute('aria-hidden'),
+          })
+        }
         const next = block.cloneNode(true)
         next.removeAttribute('id')
+        next.removeAttribute('data-dsh-rich-hidden')
+        next.removeAttribute('aria-hidden')
+        delete next.dataset.dshRichPrevDisplay
+        delete next.dataset.dshRichPrevAriaHidden
+        next.style.removeProperty('display')
         next.setAttribute('data-dsh-rich-clone', '1')
         next.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'))
         next.style.visibility = 'hidden'
@@ -1121,10 +1146,6 @@
         structureClones.set(next, block)
         structureCache.set(block, { signature: block.innerHTML, clone: next })
         structureOriginals.add(block)
-        if (!block.dataset.dshRichPrevDisplay) {
-          block.dataset.dshRichPrevDisplay = block.style.display || ''
-          block.dataset.dshRichPrevAriaHidden = block.getAttribute('aria-hidden') === null ? '\u0000' : block.getAttribute('aria-hidden')
-        }
         block.setAttribute('data-dsh-rich-hidden', '1')
         block.setAttribute('aria-hidden', 'true')
         block.style.setProperty('display', 'none', 'important')
@@ -1154,7 +1175,7 @@
         for (const block of blocks) {
           if (!block.isConnected) continue
           if (block.querySelector && block.querySelector('p,div,ul,ol,table,blockquote')) continue
-          if (!block.textContent.includes('[[')) continue
+          if (!block.textContent.includes('[[') && !structureCache.has(block)) continue
           if (block.closest('[data-dsh-ct-panel],[data-dsh-ct-ballpanel]')) continue
           const old = richDomTimers.get(block)
           if (old) { window.clearTimeout(old); richTimers.delete(old) }
@@ -1362,12 +1383,13 @@
           const signature = block.innerHTML
           if (!text.includes('[[')) {
             if (!cachedState || cachedState.text !== text || cachedState.childCount !== childCount) {
-              richState.cache.set(block, { text, signature, entries: [] })
+              richState.cache.set(block, { text, signature, textNodes: textNodesForBlock, entries: [] })
               changed = true
             }
             continue
           }
-          if (cachedState && cachedState.text === text && cachedState.signature === signature) {
+          const sameTextNodes = cachedState && Array.isArray(cachedState.textNodes) && cachedState.textNodes.length === textNodesForBlock.length && cachedState.textNodes.every((n, i) => n === textNodesForBlock[i])
+          if (cachedState && cachedState.text === text && sameTextNodes) {
             for (const entry of cachedState.entries) pushEntry(block, entry)
             continue
           }
@@ -1385,7 +1407,7 @@
             const closeRange = richRange(block, end, m.index + m[0].length)
             entries.push({ key, ranges: [range], masks: [openRange, closeRange].filter(Boolean), start, end })
           }
-          richState.cache.set(block, { text, signature, entries })
+          richState.cache.set(block, { text, signature, textNodes: textNodesForBlock, entries })
           for (const entry of entries) pushEntry(block, entry)
           changed = true
         }
@@ -3288,8 +3310,10 @@
                       if (next) applyLinkEmphasisDomRoot(root)
                       else revertLinkEmphasisDom(root)
                     }
-                    const el = expPreviewRef.current
-                    if (el) { if (next) applyLinkEmphasisDomRoot(el); else revertLinkEmphasisDom(el) }
+                    for (const preview of richPreviewRoots) {
+                      if (next) applyLinkEmphasisDomRoot(preview)
+                      else revertLinkEmphasisDom(preview)
+                    }
                   } else {
                     richState.dirty = true
                     scheduleRichRebuild(0)
@@ -3873,7 +3897,8 @@
                 richState.dirty = true
                 if (richMode() === 'dom') {
                   revertRichClones(document)
-                  for (const root of getContentRoots()) scheduleRichBlocksDom(root)
+                  const roots = getContentRoots().concat(Array.from(richPreviewRoots))
+                  for (const root of roots) scheduleRichBlocksDom(root)
                 } else {
                   scheduleRichRebuild(0)
                 }

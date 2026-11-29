@@ -810,7 +810,7 @@ export function apply(ctx) {
         if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) return jsonResponse(413, { ok: false, error: 'body too large' })
         let parsedBody
         try { parsedBody = JSON.parse(raw) } catch { return jsonResponse(400, { ok: false, error: 'invalid JSON body' }) }
-        if (parsedBody && parsedBody.scope && !Number.isInteger(parsedBody.baseRev)) {
+        if (parsedBody && !Number.isInteger(parsedBody.baseRev)) {
           return jsonResponse(400, { ok: false, error: 'baseRev (integer) is required' })
         }
         let conflict = false
