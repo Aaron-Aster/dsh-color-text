@@ -15,7 +15,7 @@ import os from 'node:os'
 import { performance } from 'node:perf_hooks'
 
 export const name = 'dsh-color-text'
-export const inject = ['connection']
+export const inject = { required: [], optional: ['connection', 'webServer'] }
 
 const SECTION_NAME = 'dsh-color-text/model-usage'
 const VARIABLE_NAME = 'dsh_color_usage'
@@ -810,6 +810,10 @@ export function apply(ctx) {
         if (raw.length > MAX_BODY) return jsonResponse(413, { ok: false, error: 'body too large' })
         let parsedBody
         try { parsedBody = JSON.parse(raw) } catch { return jsonResponse(400, { ok: false, error: 'invalid JSON body' }) }
+        const legacy = request.headers.get('x-dsh-color-text-legacy') === '1'
+        if (parsedBody && parsedBody.scope && !legacy && !Number.isInteger(parsedBody.baseRev)) {
+          return jsonResponse(400, { ok: false, error: 'baseRev (integer) is required' })
+        }
         let conflict = false
         const writeTask = configWriteChain.then(async () => {
           if (Number.isInteger(parsedBody.baseRev) && parsedBody.baseRev !== (current.rev || 0)) {

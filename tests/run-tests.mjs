@@ -773,6 +773,7 @@ await test('3. Host 20-way concurrent PUT serialization, bilingual prompts & emp
         origin: 'http://127.0.0.1:43120',
         'content-type': 'application/json',
         'x-dsh-color-text': '1',
+        'x-dsh-color-text-legacy': '1',
       }
       req.destroy = () => {}
       let rawOut = ''

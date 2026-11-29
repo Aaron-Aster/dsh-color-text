@@ -502,7 +502,13 @@
                 return
               }
               if (res.status === 409) {
-                await fetchHostConfig()
+                try {
+                  const conflict = await res.json()
+                  if (conflict && conflict.config && Number.isInteger(conflict.config.rev)) {
+                    hostRev = conflict.config.rev
+                    window.setTimeout(() => { pushPaletteToHost() }, 400)
+                  }
+                } catch { /* 忽略 */ }
                 try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
               }
               resolve(false)
@@ -532,7 +538,6 @@
           })
           if (!res.ok) {
             if (res.status === 409) {
-              await fetchHostConfig()
               try { window.dispatchEvent(new Event('dsh-color-text:conflict')) } catch { /* 忽略 */ }
             }
             return null
@@ -552,6 +557,11 @@
         state.palette[key] = { color: entry.color, brightness: clamp(value, 0.5, 1.5) }
         saveState()
         refreshAllColors()
+        if (richEnabled() && richMode() === 'dom') {
+          revertRichClones(document)
+          structureCache = new WeakMap()
+          for (const root of getContentRoots()) scheduleRichBlocksDom(root)
+        }
         pushPaletteToHost()
         try { window.dispatchEvent(new Event('dsh-color-text:palette')) } catch { /* 忽略 */ }
       }
@@ -900,7 +910,7 @@
             const p = node.parentElement
             if (!p) return NodeFilter.FILTER_REJECT
             if (p.closest('[data-dsh-color]')) return NodeFilter.FILTER_REJECT
-            if (p.closest('pre,code,script,style,textarea,kbd,samp,svg,math')) return NodeFilter.FILTER_REJECT
+            if (p.closest('pre,script,style,textarea,kbd,samp,svg,math')) return NodeFilter.FILTER_REJECT
             return NodeFilter.FILTER_ACCEPT
           },
         })
@@ -1026,7 +1036,7 @@
 
 
       const structureClones = new WeakMap()
-      const structureCache = new WeakMap()
+      let structureCache = new WeakMap()
       const structureOriginals = new Set()
 
       function revertRichClones(root) {
@@ -2073,12 +2083,14 @@
         const loadSessions = (force, includeAll) => {
           const all = includeAll === undefined ? showAllSessions : includeAll
           if (sessionsLoaded && !force && !all) return Promise.resolve(false)
+          const requestId = ++sessionsRequestRef.current
           return fetch(HOST_SESSIONS_URL + (all ? '?all=1' : ''), {
             cache: 'no-store',
             headers: HOST_HEADERS,
           })
             .then(r => r.ok ? r.json() : null)
             .then(data => {
+              if (requestId !== sessionsRequestRef.current) return false
               if (data && Array.isArray(data.sessions)) {
                 setSessionList(data.sessions)
                 setSessionsLoaded(true)
