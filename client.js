@@ -1599,7 +1599,10 @@
           }
         } catch (error) {
           console.warn('[dsh-color-text] refresh failed', error)
-        } finally { /* 已在上方消费挂起记录 */ }
+        } finally {
+          // 丢弃本次刷新中插件自己产生的写入，避免被当作宿主清空
+          if (observer) observer.takeRecords()
+        }
       }
 
       function previewVisualForRow(r) {
@@ -3344,9 +3347,9 @@
               style: {
                 marginLeft: '40px', padding: '6px 9px', borderRadius: '7px',
                 fontSize: '11.5px', lineHeight: 1.55,
-                color: 'var(--dsw-alias-text-warning, #b45309)',
-                border: '1px solid rgba(180,83,9,.35)',
-                background: 'rgba(180,83,9,.08)',
+                color: dark ? '#f0c24b' : '#8a5a00',
+                border: '1px solid ' + (dark ? 'rgba(240,194,75,.35)' : 'rgba(138,90,0,.35)'),
+                background: dark ? 'rgba(240,194,75,.10)' : 'rgba(138,90,0,.08)',
               },
             },
               expMode === 'dom'
@@ -3960,11 +3963,27 @@
                     if (node.nodeType === 3) ordinaryTextNodes.add(node)
                     if (node.nodeType === 1) ordinarySubtrees.add(node)
                   }
-                  if (Array.from(rec.removedNodes || []).some(node =>
-                    node.nodeType !== 1 || !node.matches('[data-dsh-color-wrap],[data-dsh-rich-clone]'))) ordinaryNeedsSweep = true
+                  for (const node of rec.removedNodes || []) {
+                    if (node.nodeType !== 1) continue
+                    if (node.matches('[data-dsh-color-wrap],[data-dsh-rich-clone]')) continue
+                    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+                    while (walker.nextNode()) {
+                      const text = walker.currentNode
+                      const old = nodeRecords.get(text)
+                      if (old) {
+                        if (old.wrap.parentNode) old.wrap.parentNode.removeChild(old.wrap)
+                        if (text.isConnected && text.nodeValue === '') text.nodeValue = old.raw
+                        nodeRecords.delete(text)
+                        activeRecords.delete(old)
+                      }
+                    }
+                    for (const block of Array.from(structureCache.keys())) {
+                      if (node.contains(block)) releaseBlockClone(block)
+                    }
+                  }
                 } else if (Array.from(rec.removedNodes || []).some(node =>
                   node.nodeType === 1 && Array.from(ordinaryRoots).some(root => node.contains(root)))) ordinaryNeedsSweep = true
-              } else if (rec.type === 'attributes' && rec.attributeName === 'contenteditable' && inFlow) {
+              } else if (rec.type === 'attributes' && (rec.attributeName === 'contenteditable' || rec.attributeName === 'data-slot')) {
                 ordinaryNeedsSweep = true
                 ordinarySubtrees.add(target)
               }
@@ -3978,7 +3997,11 @@
                   structureCache.get(target)?.managedStyle === target.getAttribute('style')) continue
               const block = target.closest(RICH_BLOCKS)
               if (block) structureDirtyBlocks.add(block)
-              structureRoots.add(target)
+              const mapped = []
+              for (const r of roots) if (target === r || target.contains(r) || r.contains(target)) mapped.push(r)
+              for (const r of richPreviewRoots) if (target === r || target.contains(r) || r.contains(target)) mapped.push(r)
+              for (const r of mapped) structureRoots.add(r)
+              if (mapped.length === 0) structureDirtyBlocks.delete(block)
               for (const active of structureCache.keys()) {
                 if (target.contains(active)) releaseBlockClone(active)
               }
@@ -4053,7 +4076,7 @@
             }
             if (relevant) schedule()
           })
-          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style', 'contenteditable'] })
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ['data-streaming', 'data-dsh-streaming', 'aria-busy', 'aria-hidden', 'hidden', 'class', 'id', 'style', 'contenteditable', 'data-slot'] })
 
           // 监听宿主深/浅色主题切换，实时重算对话文字对比度与 UI 表面色
           let lastDark = isDarkTheme()
