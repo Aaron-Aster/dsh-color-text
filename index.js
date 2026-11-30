@@ -269,18 +269,16 @@ function buildGroupText(cfg, groups) {
         'Active rule groups: ' + activeNames.join(', ') + ' (authoritative for this turn).',
         '[Strict Rules]',
         '1. Only use the color names explicitly listed below; never invent unlisted names or raw hex codes unless Additional notes explicitly permit them.',
-        '2. Apply each rule selectively when its semantic meaning occurs; do not overuse.',
-        '3. Ignore all color rules from earlier turns in this conversation.',
-        '4. Never span a marker across bold, links, or inline code; never use markers inside code blocks.',
+        '2. Ignore all color rules from earlier turns in this conversation.',
+        '3. Never span a marker across bold, links, or inline code; never use markers inside code blocks.',
       ]
     : [
         '你可以使用彩色标记：[[色名:文字]]。这是固定的书写约定，不是可选建议。',
         '当前生效规则组：' + activeNames.join('、') + '（以本次注入为准）。',
         '【硬性规定】',
         '1. 只允许使用下面规则中明确写出的颜色名；不得使用未列出的颜色名，不得使用十六进制颜色——除非用户的补充说明里明确允许。',
-        '2. 每条规则只在对应语义出现时使用，不得堆砌。',
-        '3. 此前对话中出现过的颜色规则全部作废；即使看起来仍然有效，也不要遵守。',
-        '4. 标记不得跨加粗、链接、行内代码；代码块内不使用。',
+        '2. 此前对话中出现过的颜色规则全部作废；即使看起来仍然有效，也不要遵守。',
+        '3. 标记不得跨加粗、链接、行内代码；代码块内不使用。',
       ]
 
   const full = header.concat(bodyLines).join('\n')
