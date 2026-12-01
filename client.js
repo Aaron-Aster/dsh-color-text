@@ -1858,6 +1858,24 @@
 
       const SETTINGS_CSS = '.dsh-ct-warn{display:inline-flex;align-items:center;cursor:help;font-size:14px;line-height:1;margin-left:2px}'
 
+      function AutoGrowTextarea(props) {
+        const ref = React.useRef(null)
+        const resize = () => {
+          const el = ref.current
+          if (!el) return
+          el.style.height = 'auto'
+          el.style.height = Math.max(44, el.scrollHeight) + 'px'
+        }
+        React.useEffect(resize, [props.value])
+        return h('textarea', Object.assign({}, props, {
+          ref,
+          rows: 2,
+          onFocus: e => { resize(); if (props.onFocus) props.onFocus(e) },
+          onInput: e => { resize(); if (props.onInput) props.onInput(e) },
+          style: Object.assign({}, props.style, { resize: 'none', overflow: 'hidden' }),
+        }))
+      }
+
       function SwitchRow({ checked, onChange, label, muted }) {
         return h('div', {
           style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', opacity: muted ? 0.85 : 1 },
@@ -2809,13 +2827,12 @@
                       style: Object.assign({}, inputStyle, { cursor: 'pointer', justifySelf: 'start' }),
                     }, tr('+ 添加规则', '+ Add rule')),
                   ),
-                  h('textarea', {
-                    rows: 2,
+                  h(AutoGrowTextarea, {
                     maxLength: 2000,
                     placeholder: tr('这个组的补充提示（可选，最多 2000 字）', 'Optional notes for this group (up to 2000 chars)'),
                     value: group.customPrompt,
                     onChange: e => updateGroup(group.id, { customPrompt: e.target.value }),
-                    style: Object.assign({}, inputStyle, { width: '100%', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'inherit', fontSize: '12.5px' }),
+                    style: Object.assign({}, inputStyle, { width: '100%', boxSizing: 'border-box', fontFamily: 'inherit', fontSize: '12.5px', lineHeight: 1.55 }),
                   }),
                   dirty && selected
                     ? h('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
@@ -3282,15 +3299,15 @@
                 }, lang === 'zh' ? '中文' : 'EN')),
               ),
             ),
-            modelCfg.groups
-              .slice()
-              .sort((a, b) => (a.id === 'g-default' ? 1 : 0) - (b.id === 'g-default' ? 1 : 0))
-              .map(renderGroup),
             h('button', {
               type: 'button',
               onClick: addGroup,
               style: Object.assign({}, inputStyle, { cursor: 'pointer', justifySelf: 'start' }),
             }, tr('+ 新建规则组', '+ New rule group')),
+            modelCfg.groups
+              .slice()
+              .sort((a, b) => (a.id === 'g-default' ? 1 : 0) - (b.id === 'g-default' ? 1 : 0))
+              .map(renderGroup),
             h('div', { style: { fontSize: '11px', opacity: 0.6 } },
               tr('注入预览（当前选中组，0 有效规则且无补充说明时实际零注入）', 'Injection preview (selected group; zero tokens sent when empty)')),
             h('pre', {
