@@ -1220,6 +1220,7 @@
           processRichBlockDom(block)
           if (++processed >= STRUCTURE_BATCH_SIZE) break
         }
+        if (structureDirtyBlocks.size === 0) buildFallbackHighlights()
         scheduleStructurePass()
       }
 
@@ -1229,6 +1230,7 @@
       }
 
       function clearStructureQueue() {
+        clearFallbackHighlights()
         if (structureFrame !== null) cancelAnimationFrame(structureFrame)
         structureFrame = null
         structureRoots.clear()
@@ -1492,6 +1494,110 @@
         applyHighlightCss(rules.join('\n'))
         const debug = (() => { try { return localStorage.getItem('dsh-color-text:debug') === '1' } catch { return false } })()
         if (debug) console.info('[dsh-color-text] highlight ranges:', colorBuckets.size, linkBuckets.size, maskRanges.length)
+      }
+
+      const fallbackNames = new Set()
+
+      function fallbackEligible(block) {
+        if (!block || !block.isConnected) return false
+        if (block.closest('[data-dsh-rich-clone]')) return false
+        if (!block.textContent.includes('[[')) return false
+        if (block.closest('pre,code,script,style,textarea,[contenteditable="true"]')) return false
+        const hasControls = block.hasAttribute('id') ||
+          !!block.querySelector('button,input,textarea,select,[role="button"],[contenteditable],[id]')
+        return hasControls || !isRichLeaf(block)
+      }
+
+      function clearFallbackHighlights() {
+        if (typeof CSS !== 'undefined' && CSS.highlights) {
+          for (const name of fallbackNames) CSS.highlights.delete(name)
+        }
+        fallbackNames.clear()
+        if (richState.styleEl && richMode() === 'dom') richState.styleEl.textContent = ''
+      }
+
+      function buildFallbackHighlights() {
+        const supported = typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight === 'function'
+        if (!supported || !richEnabled() || richMode() !== 'dom') { clearFallbackHighlights(); return }
+        const dark = isDarkTheme()
+        const linkEmphasis = linkEmphasisEnabled()
+        const colorBuckets = new Map()
+        const linkBuckets = new Map()
+        const maskRanges = []
+        for (const block of collectRichBlocks()) {
+          if (!fallbackEligible(block)) continue
+          if (!isStructureVisible(block)) continue
+          const nodes = richTextNodes(block)
+          const text = nodes.map(n => n.nodeValue).join('')
+          MARK.lastIndex = 0
+          let m
+          while ((m = MARK.exec(text)) !== null) {
+            const key = m[1]
+            const color = effectiveColor(key)
+            if (!color) continue
+            const start = m.index + key.length + 3
+            const end = m.index + m[0].length - 2
+            const range = richRange(block, start, end, nodes)
+            if (!range) continue
+            const bucketKey = color + '|' + entryBrightness(key)
+            if (!colorBuckets.has(bucketKey)) colorBuckets.set(bucketKey, { color, ranges: [] })
+            colorBuckets.get(bucketKey).ranges.push(range)
+            const openRange = richRange(block, m.index, start, nodes)
+            const closeRange = richRange(block, end, m.index + m[0].length, nodes)
+            if (openRange) maskRanges.push(openRange)
+            if (closeRange) maskRanges.push(closeRange)
+            if (linkEmphasis) {
+              const offsets = new Map()
+              let acc = 0
+              for (const n of nodes) { offsets.set(n, acc); acc += n.nodeValue.length }
+              block.querySelectorAll('a').forEach(a => {
+                const anchorTexts = richTextNodes(a)
+                if (!anchorTexts.length) return
+                const first = anchorTexts[0]
+                const last = anchorTexts[anchorTexts.length - 1]
+                if (!offsets.has(first) || !offsets.has(last)) return
+                const aStart = offsets.get(first)
+                const aEnd = offsets.get(last) + last.nodeValue.length
+                if (aEnd <= start || aStart >= end) return
+                const from = Math.max(aStart, start)
+                const to = Math.min(aEnd, end)
+                const rangeStart = richPointAt(nodes, from)
+                const rangeEnd = richPointAt(nodes, to)
+                if (!rangeStart || !rangeEnd) return
+                const ar = document.createRange()
+                try { ar.setStart(rangeStart.node, rangeStart.offset); ar.setEnd(rangeEnd.node, rangeEnd.offset) } catch { return }
+                const tint = lightenHex(color, dark)
+                if (!linkBuckets.has(tint)) linkBuckets.set(tint, [])
+                linkBuckets.get(tint).push(ar)
+              })
+            }
+          }
+        }
+        clearFallbackHighlights()
+        if (!colorBuckets.size) return
+        const style = ensureHighlightStyleEl()
+        const rules = []
+        let index = 0
+        for (const [bucketKey, bucket] of colorBuckets) {
+          const name = 'dsh-ct-fb-' + (index++)
+          fallbackNames.add(name)
+          CSS.highlights.set(name, new Highlight(...bucket.ranges))
+          rules.push('::highlight(' + name + '){color:' + bucket.color + ';}')
+        }
+        index = 0
+        for (const [mixed, ranges] of linkBuckets) {
+          const name = 'dsh-ct-fblink-' + (index++)
+          fallbackNames.add(name)
+          CSS.highlights.set(name, new Highlight(...ranges))
+          rules.push('::highlight(' + name + '){color:' + mixed + ';text-decoration:underline;}')
+        }
+        if (maskRanges.length) {
+          const maskName = 'dsh-ct-fbmask'
+          fallbackNames.add(maskName)
+          CSS.highlights.set(maskName, new Highlight(...maskRanges))
+          rules.push('::highlight(' + maskName + '){color:transparent;background-color:transparent;text-decoration:none;-webkit-text-fill-color:transparent;}')
+        }
+        style.textContent = rules.join('\n')
       }
 
       function scheduleRichRebuild(delay) {
